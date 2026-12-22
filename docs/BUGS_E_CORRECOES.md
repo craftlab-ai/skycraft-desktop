@@ -4,6 +4,19 @@ Histórico técnico de todos os erros encontrados durante o desenvolvimento e au
 
 ---
 
+## v0.1.2 — Auditoria de Concorrência, Multi-Monitor e Whisper (6 Bugs Corrigidos)
+
+| ID | Severidade | Bug / Sintoma | Causa Raiz | Arquivos | Correção Aplicada |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **BUG-018** | **Baixo** | Versão em `Cargo.toml` desatualizada (`0.1.0`) | Tag GitHub avançou sem bump no manifesto Rust. | `Cargo.toml` | Atualizado para `version = "0.1.2"`. |
+| **BUG-017** | **Médio** | Falar *"cancela"* / *"esquece"* / *"nada não"* chamava a IA | Stop-words isoladas não eram interceptadas localmente. | `src/fast_commands.rs` | Interceptação `< 1 ms` respondendo `"Tudo bem."` sem chamar IA. |
+| **BUG-016** | **Médio** | Cliques rejeitados em setups com 2 monitores | `validate_bounds` validava apenas contra `(0..w, 0..h)` do monitor primário. | `src/win_hooks.rs`, `src/control.rs` | Validação usando `virtual_screen_bounds()` (`SM_XVIRTUALSCREEN..SM_CXVIRTUALSCREEN`). |
+| **BUG-015** | **Médio** | Loop de 2–4 palavras alternadas no Whisper (`"abre o abre o abre o"`) | Trava anterior detectava apenas repetição de 1 único token seguido. | `src/voice/whisper.rs` | Adicionado `detect_ngram_cycle` (2..=4 tokens repetidos 3x) com corte da cauda repetida. |
+| **BUG-014** | **Alto** | `cached_early` vazando se o usuário pausasse a bolinha no meio do hangover | Worker do Whisper não verificava `listening_enabled` em `Early`/`ConfirmEarly`. | `src/ui.rs` | Passado `listening_voice` para o worker; descarta `cached_early` se mutado. |
+| **BUG-013** | **Alto** | `prewarm_session` travava `Mutex` do `agy` durante o boot impedindo cancelar | `PersistentAgy::spawn()` rodava dentro do `AGY_SESSION.lock().await`. | `src/providers/antigravity.rs` | `spawn()` movido para fora do `Mutex` + aquisição do lock em `tokio::select!` com `kill_wait`. |
+
+---
+
 ## v0.1.1 — Auditoria Pós-Freefall (6 Bugs Corrigidos)
 
 | ID | Severidade | Bug / Sintoma | Causa Raiz | Arquivos | Correção Aplicada |

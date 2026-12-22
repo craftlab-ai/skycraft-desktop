@@ -149,7 +149,16 @@ pub async fn invoke(
     guard: &SafetyGuard,
 ) -> Result<String> {
     let lock = AGY_SESSION.get_or_init(|| Mutex::new(None));
-    let mut session_guard = lock.lock().await;
+    let kill_wait = async {
+        while !guard.is_killed() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+
+    let mut session_guard = tokio::select! {
+        g = lock.lock() => g,
+        _ = kill_wait => return Err(anyhow!("Interrompido pelo usuário")),
+    };
 
     if guard.is_killed() {
         return Err(anyhow!("Interrompido pelo usuário"));
@@ -185,14 +194,19 @@ pub async fn invoke(
 }
 
 /// Pre-warms the persistent `agy.exe` session in the background at app startup
-/// so even the very first voice command responds in ~1s.
+/// WITHOUT holding the session Mutex during spawn, so user cancels never block.
 pub async fn prewarm_session(binary: &Path) {
     let lock = AGY_SESSION.get_or_init(|| Mutex::new(None));
-    let mut session_guard = lock.lock().await;
-    if session_guard.is_none()
-        && let Ok(session) = PersistentAgy::spawn(binary).await
-    {
-        *session_guard = Some(session);
+    if lock.lock().await.is_some() {
+        return;
+    }
+    if let Ok(mut session) = PersistentAgy::spawn(binary).await {
+        let mut session_guard = lock.lock().await;
+        if session_guard.is_none() {
+            *session_guard = Some(session);
+        } else {
+            let _ = session.child.kill().await;
+        }
     }
 }
 

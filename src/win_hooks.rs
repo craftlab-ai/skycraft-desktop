@@ -193,6 +193,18 @@ fn make_mouse_input(dx: i32, dy: i32, flags: u32) -> INPUT {
     }
 }
 
+/// Returns the real Windows virtual desktop bounds `(min_x, min_y, max_x, max_y)`
+/// covering all connected monitors (including monitors left/above primary).
+pub fn virtual_screen_bounds() -> (i32, i32, i32, i32) {
+    unsafe {
+        let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let vy = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let vw = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vh = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        (vx, vy, vx + vw, vy + vh)
+    }
+}
+
 fn to_abs_virtual_coords(x: i32, y: i32) -> (i32, i32) {
     unsafe {
         let vx = GetSystemMetrics(SM_XVIRTUALSCREEN);

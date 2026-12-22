@@ -76,12 +76,13 @@ impl AgentDecision {
 }
 
 fn validate_bounds(x: i32, y: i32, bounds: Option<(u32, u32)>) -> Result<()> {
-    if let Some((w, h)) = bounds
-        && (x < 0 || y < 0 || x >= w as i32 || y >= h as i32)
-    {
-        return Err(anyhow!(
-            "Coordenada ({x}, {y}) fora dos limites da tela ({w}x{h}) — rejeitada por segurança"
-        ));
+    if bounds.is_some() {
+        let (min_x, min_y, max_x, max_y) = win_hooks::virtual_screen_bounds();
+        if x < min_x || y < min_y || x >= max_x || y >= max_y {
+            return Err(anyhow!(
+                "Coordenada ({x}, {y}) fora do virtual screen ({min_x}..{max_x}, {min_y}..{max_y}) — rejeitada"
+            ));
+        }
     }
     Ok(())
 }

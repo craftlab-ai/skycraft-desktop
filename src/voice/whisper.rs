@@ -150,6 +150,13 @@ impl LocalWhisper {
             }
             tokens.push(next_token);
             generated.push(next_token);
+
+            // Detect 2..=4 token repeating cycles (e.g. "abre o abre o abre o") and trim tail
+            if let Some(cycle_len) = detect_ngram_cycle(&generated) {
+                let new_len = generated.len().saturating_sub(cycle_len * 2);
+                generated.truncate(new_len);
+                break;
+            }
         }
 
         let text = self
@@ -159,6 +166,21 @@ impl LocalWhisper {
 
         Ok(clean_transcript(&text))
     }
+}
+
+fn detect_ngram_cycle(tokens: &[u32]) -> Option<usize> {
+    for n in 2..=4 {
+        if tokens.len() >= n * 3 {
+            let len = tokens.len();
+            let a = &tokens[len - n..len];
+            let b = &tokens[len - 2 * n..len - n];
+            let c = &tokens[len - 3 * n..len - 2 * n];
+            if a == b && b == c {
+                return Some(n);
+            }
+        }
+    }
+    None
 }
 
 fn clean_transcript(raw: &str) -> String {

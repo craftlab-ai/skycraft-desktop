@@ -146,6 +146,7 @@ impl SkycraftOrbApp {
         // Background thread: load Whisper-tiny (Portuguese) with speculative EarlyTranscriber
         let tx_voice = tx.clone();
         let ctx_voice = egui_ctx.clone();
+        let listening_voice = listening_enabled.clone();
         std::thread::spawn(move || {
             let _ = tx_voice.send((0, AgentEvent::VoiceLoading("Carregando voz...".into())));
             ctx_voice.request_repaint();
@@ -160,10 +161,17 @@ impl SkycraftOrbApp {
                     while let Ok(chunk) = utterance_rx.recv() {
                         match chunk {
                             MicUtterance::Early(pcm_16k) => {
-                                // Speculatively transcribe in background during 250ms hangover
+                                if !listening_voice.load(Ordering::Relaxed) {
+                                    cached_early = None;
+                                    continue;
+                                }
                                 cached_early = whisper.transcribe_pt(&pcm_16k).ok();
                             }
                             MicUtterance::ConfirmEarly => {
+                                if !listening_voice.load(Ordering::Relaxed) {
+                                    cached_early = None;
+                                    continue;
+                                }
                                 if let Some(text) = cached_early.take()
                                     && !text.is_empty()
                                 {

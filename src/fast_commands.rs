@@ -11,6 +11,24 @@ use std::os::windows::process::CommandExt;
 pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
     let lower = goal.trim().to_lowercase();
 
+    // 0. Standalone cancel / stop words (< 1ms, zero AI call)
+    let cancel_words = [
+        "para",
+        "pare",
+        "parar",
+        "cancela",
+        "cancelar",
+        "esquece",
+        "deixa pra lá",
+        "deixa pra la",
+        "nada não",
+        "nada nao",
+    ];
+    let stripped = lower.trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace());
+    if cancel_words.iter().any(|&w| stripped == w) {
+        return Some("Tudo bem.".into());
+    }
+
     // 1. Time & Date
     if lower.contains("que horas") || lower.contains("que hora") || lower == "horas" {
         let now = Local::now();
