@@ -4,6 +4,19 @@ Histórico técnico de todos os erros encontrados durante o desenvolvimento e au
 
 ---
 
+## v0.2.1 — Auditoria do Motor de Voz Neural e Seletor Antigravity (6 Bugs Corrigidos)
+
+| ID | Severidade | Bug / Sintoma | Causa Raiz | Arquivos | Correção Aplicada |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **BUG-030** | **Baixo** | `skycraft_tts.mp3` e `skycraft_codex_out.txt` sobravam em `%TEMP%` | `on_exit` só removia `skycraft_frame.jpg`. | `src/ui.rs` | Limpeza dos 3 arquivos temporários no `on_exit`. |
+| **BUG-029** | **Médio** | Respostas começando com `-` quebravam o `edge-tts` e URLs eram soletradas | `--text "- Item"` confundia o `argparse`; URLs não eram filtradas. | `src/voice/speaker.rs` | Uso de `--text=<texto>` + remoção de URLs (`http://`/`https://`), quebras de linha e hifens iniciais no `sanitize_for_speech`. |
+| **BUG-028** | **Médio** | Trocar de modelo no menu causava cold-start na próxima fala | `set_model` não reiniciava nem pré-aquecia a nova sessão. | `src/providers/antigravity.rs`, `src/ui.rs` | Criado `switch_model_and_prewarm` disparado em background ao clicar no modelo. |
+| **BUG-027** | **Alto** | Status `agy usage` não atualizava após clicar em "Conectar" | `check_auth_status` só rodava uma vez na inicialização. | `src/ui.rs` | Re-dispara `check_auth_status` automaticamente sempre que o menu é aberto. |
+| **BUG-026** | **Alto** | `mci_close()` na thread da UI era ignorado pelo Win32 MCI | Win32 MCI exige thread-affinity (mesma thread que abriu o alias `skytts`). | `src/voice/speaker.rs` | Removido `mci_close()` de `stop()`; o loop da thread dona fecha `skytts` via `interrupt`. |
+| **BUG-025** | **Crítico** | `edge-tts.exe` bloqueava a thread sem timeout e não morria no `stop()` | `cmd.status()` síncrono mantinha `tts_speaking = true` em falha de rede. | `src/voice/speaker.rs` | Trocado para `cmd.spawn()` + polling `try_wait()` (40ms, timeout 6s) com `child.kill()` imediato e fallback para Maria Offline. |
+
+---
+
 ## v0.1.3 — Auditoria de Segurança, Resiliência de Provedores e Parser JSON (6 Bugs Corrigidos)
 
 | ID | Severidade | Bug / Sintoma | Causa Raiz | Arquivos | Correção Aplicada |

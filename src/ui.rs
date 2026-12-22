@@ -388,6 +388,16 @@ impl SkycraftOrbApp {
                     ProviderKind::Gemini.detect_binary().is_some(),
                 ),
             ];
+            // Re-check real Antigravity login/quota status whenever the menu opens
+            if let Some(agy_bin) = ProviderKind::Antigravity.detect_binary() {
+                let tx_auth = self.tx.clone();
+                let ctx_auth = ctx.clone();
+                self.rt.spawn(async move {
+                    let status = antigravity::check_auth_status(&agy_bin).await;
+                    let _ = tx_auth.send((0, AgentEvent::AuthStatus(status)));
+                    ctx_auth.request_repaint();
+                });
+            }
         }
         self.menu_open = open;
         let target = if open {
@@ -799,7 +809,12 @@ impl SkycraftOrbApp {
                             .corner_radius(CornerRadius::same(7));
                             if ui.add(btn).clicked() {
                                 antigravity::set_model(m);
-                                self.push_log(format!("Modelo Antigravity: {}", m.label()));
+                                self.push_log(format!("Modelo Antigravity: {} (aquecendo...)", m.label()));
+                                if let Some(bin) = ProviderKind::Antigravity.detect_binary() {
+                                    self.rt.spawn(async move {
+                                        antigravity::switch_model_and_prewarm(&bin, m).await;
+                                    });
+                                }
                             }
                         }
                     });
@@ -890,7 +905,10 @@ impl eframe::App for SkycraftOrbApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.speaker.stop();
         self.guard.trigger_kill();
-        let _ = std::fs::remove_file(std::env::temp_dir().join("skycraft_frame.jpg"));
+        let tmp = std::env::temp_dir();
+        let _ = std::fs::remove_file(tmp.join("skycraft_frame.jpg"));
+        let _ = std::fs::remove_file(tmp.join("skycraft_tts.mp3"));
+        let _ = std::fs::remove_file(tmp.join("skycraft_codex_out.txt"));
         self.rt.block_on(providers::antigravity::shutdown_session());
     }
 

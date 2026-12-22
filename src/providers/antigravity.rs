@@ -296,6 +296,20 @@ pub fn launch_login(binary: &Path) {
     let _ = cmd.spawn();
 }
 
+/// Switches the active Antigravity model, tears down any old session, and pre-warms
+/// the new model in background so the next voice turn is already hot.
+pub async fn switch_model_and_prewarm(binary: &Path, model: AgyModel) {
+    set_model(model);
+    let lock = AGY_SESSION.get_or_init(|| Mutex::new(None));
+    {
+        let mut guard = lock.lock().await;
+        if let Some(mut old) = guard.take() {
+            let _ = old.child.kill().await;
+        }
+    }
+    prewarm_session(binary).await;
+}
+
 /// Pre-warms the persistent `agy.exe` session in the background at app startup
 /// WITHOUT holding the session Mutex during spawn, so user cancels never block.
 pub async fn prewarm_session(binary: &Path) {

@@ -183,7 +183,8 @@ impl VoiceSpeaker {
 
     pub fn stop(&self) {
         self.interrupt.store(true, Ordering::SeqCst);
-        mci_close();
+        // Do NOT call `mci_close()` from UI thread (Win32 MCI is thread-affine);
+        // the speaker thread checks `interrupt` every 40ms and closes `skytts` on its own thread.
         let _ = self.tx.send(SpeakerCmd::Stop);
     }
 }
@@ -200,13 +201,10 @@ fn synthesize_and_play_neural(
 
     let mut cmd = Command::new(edge_bin);
     cmd.args([
-        "--voice",
-        voice_id,
+        &format!("--voice={voice_id}"),
         "--rate=+8%",
-        "--text",
-        text,
-        "--write-media",
-        &mp3_path.to_string_lossy(),
+        &format!("--text={text}"),
+        &format!("--write-media={}", mp3_path.to_string_lossy()),
     ]);
     #[cfg(target_os = "windows")]
     {
@@ -214,13 +212,37 @@ fn synthesize_and_play_neural(
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let ok = cmd
-        .status()
-        .map(|s| s.success() && mp3_path.exists())
-        .unwrap_or(false);
-
-    if !ok || interrupt.load(Ordering::Relaxed) {
+    let Ok(mut child) = cmd.spawn() else {
         return false;
+    };
+
+    // Wait up to 6s polling every 40ms so `stop()` kills `edge-tts.exe` immediately
+    let synth_start = Instant::now();
+    let mut synth_ok = false;
+    while synth_start.elapsed() < Duration::from_secs(6) {
+        if interrupt.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return true;
+        }
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                synth_ok = status.success() && mp3_path.exists();
+                break;
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(40)),
+            Err(_) => break,
+        }
+    }
+
+    if !synth_ok {
+        let _ = child.kill();
+        let _ = child.wait();
+        return false;
+    }
+
+    if interrupt.load(Ordering::Relaxed) {
+        return true;
     }
 
     let open_cmd = format!(
@@ -282,13 +304,18 @@ fn mci_close() {
     let _ = mci_exec("close skytts");
 }
 
-/// Strips markdown symbols/URLs so spoken responses sound clean and natural.
+/// Strips markdown symbols, URLs, and newlines so spoken responses sound clean and natural.
 fn sanitize_for_speech(raw: &str) -> String {
-    let cleaned = raw
+    let no_urls: Vec<&str> = raw
+        .split_whitespace()
+        .filter(|w| !w.starts_with("http://") && !w.starts_with("https://"))
+        .collect();
+    let joined = no_urls.join(" ");
+    let cleaned = joined
         .replace("**", "")
         .replace("__", "")
-        .replace(['`', '#'], "");
-    let trimmed = cleaned.trim();
+        .replace(['`', '#', '\r', '\n'], " ");
+    let trimmed = cleaned.trim().trim_start_matches('-').trim();
     if trimmed.chars().count() > 420 {
         format!("{}...", trimmed.chars().take(420).collect::<String>())
     } else {
