@@ -1,12 +1,16 @@
-use crate::providers::build_hidden_command;
-use anyhow::{Context, Result, anyhow};
+use crate::providers::{build_hidden_command, run_cancellable_cli};
+use crate::safety::SafetyGuard;
+use anyhow::Result;
 use std::path::Path;
-use std::process::Stdio;
-use tokio::io::AsyncWriteExt;
 
 /// Calls the user's authenticated OpenAI Codex CLI (`codex exec`) with native `-i <image>`
-/// attachment and `-o <file>` for clean last-message capture.
-pub async fn invoke(binary: &Path, prompt: &str, image_path: &Path) -> Result<String> {
+/// attachment (when file exists), `-o <file>`, 45s timeout, and instant cancellation.
+pub async fn invoke(
+    binary: &Path,
+    prompt: &str,
+    image_path: &Path,
+    guard: &SafetyGuard,
+) -> Result<String> {
     let out_file = std::env::temp_dir().join("skycraft_codex_out.txt");
     let _ = std::fs::remove_file(&out_file);
 
@@ -26,36 +30,8 @@ pub async fn invoke(binary: &Path, prompt: &str, image_path: &Path) -> Result<St
         "-".to_string(),
     ]);
 
-    let mut cmd = build_hidden_command(binary, &args);
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    let mut child = cmd
-        .spawn()
-        .context("Falha ao iniciar processo do Codex CLI")?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(prompt.as_bytes())
-            .await
-            .context("Falha ao enviar prompt para stdin do Codex")?;
-        drop(stdin);
-    }
-
-    let output = child
-        .wait_with_output()
-        .await
-        .context("Falha ao aguardar saída do Codex CLI")?;
-
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(anyhow!(
-            "Codex CLI falhou ({}): {}",
-            output.status,
-            stderr.trim()
-        ));
-    }
+    let cmd = build_hidden_command(binary, &args);
+    let stdout = run_cancellable_cli(cmd, prompt, guard, "Codex").await?;
 
     if let Ok(content) = std::fs::read_to_string(&out_file)
         && !content.trim().is_empty()
@@ -63,5 +39,5 @@ pub async fn invoke(binary: &Path, prompt: &str, image_path: &Path) -> Result<St
         return Ok(content);
     }
 
-    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+    Ok(stdout)
 }

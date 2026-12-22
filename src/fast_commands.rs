@@ -25,7 +25,7 @@ pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
         "nada nao",
     ];
     let stripped = lower.trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace());
-    if cancel_words.iter().any(|&w| stripped == w) {
+    if cancel_words.contains(&stripped) {
         return Some("Tudo bem.".into());
     }
 

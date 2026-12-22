@@ -354,6 +354,27 @@ impl SkycraftOrbApp {
         if self.menu_open == open {
             return;
         }
+        if open {
+            // Re-scan installed CLIs dynamically whenever the user opens the menu
+            self.provider_status = [
+                (
+                    ProviderKind::Antigravity,
+                    ProviderKind::Antigravity.detect_binary().is_some(),
+                ),
+                (
+                    ProviderKind::Claude,
+                    ProviderKind::Claude.detect_binary().is_some(),
+                ),
+                (
+                    ProviderKind::Codex,
+                    ProviderKind::Codex.detect_binary().is_some(),
+                ),
+                (
+                    ProviderKind::Gemini,
+                    ProviderKind::Gemini.detect_binary().is_some(),
+                ),
+            ];
+        }
         self.menu_open = open;
         let target = if open {
             MENU_WINDOW_SIZE

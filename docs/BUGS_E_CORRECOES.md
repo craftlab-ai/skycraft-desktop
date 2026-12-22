@@ -4,6 +4,19 @@ Histórico técnico de todos os erros encontrados durante o desenvolvimento e au
 
 ---
 
+## v0.1.3 — Auditoria de Segurança, Resiliência de Provedores e Parser JSON (6 Bugs Corrigidos)
+
+| ID | Severidade | Bug / Sintoma | Causa Raiz | Arquivos | Correção Aplicada |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **BUG-024** | **Baixo** | Warning do `cargo clippy` em `fast_commands.rs` | Uso de `iter().any(\|&w\| stripped == w)` em slice. | `src/fast_commands.rs` | Substituído por `cancel_words.contains(&stripped)` (0 warnings no `clippy`). |
+| **BUG-023** | **Médio** | Status `[OK]`/`[--]` dos CLIs ficava congelado até reiniciar o app | `provider_status` era detectado apenas no `SkycraftOrbApp::new`. | `src/ui.rs` | Re-escaneia automaticamente os CLIs no `PATH` ao abrir o menu com clique direito. |
+| **BUG-022** | **Médio** | `Enter` final de `TypeText` podia virar `Ctrl+Enter` se o usuário tocasse no teclado | Modificadores não eram rechecados antes do `Key::Return`. | `src/control.rs` | Recheca `guard.is_killed()` e `human_holding_modifier()` antes de disparar `Return`. |
+| **BUG-021** | **Alto** | `ui_click` em botões sensíveis (*Excluir, Enviar, Pagar*) executava sem confirmação | `detect_risky_action` só inspecionava `Hotkey` e `TypeText`. | `src/safety.rs` | Adicionada verificação de palavras destrutivas em `DesktopAction::UiClick` acionando confirmação âmbar. |
+| **BUG-020** | **Alto** | `Claude`, `Codex` e `Gemini` sem timeout nem cancelamento ao apertar `Alt+Esc` | Apenas `antigravity.rs` usava `kill_on_drop` + `tokio::select!`. | `src/providers/mod.rs`, `claude.rs`, `codex.rs`, `gemini.rs` | Criado helper `run_cancellable_cli` com `kill_on_drop(true)`, timeout de 45s e cancelamento instantâneo. |
+| **BUG-019** | **Alto** | Parser JSON falhava quando a IA incluía `{}` extras na explicação | `find('{')..rfind('}')` capturava texto inválido entre dois objetos. | `src/providers/mod.rs` | Extração prioritária de blocos ```` ```json ```` + varredura de objetos `{ ... }` balanceados respeitando strings/escapes. |
+
+---
+
 ## v0.1.2 — Auditoria de Concorrência, Multi-Monitor e Whisper (6 Bugs Corrigidos)
 
 | ID | Severidade | Bug / Sintoma | Causa Raiz | Arquivos | Correção Aplicada |

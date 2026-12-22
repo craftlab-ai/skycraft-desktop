@@ -144,6 +144,11 @@ pub fn execute_action(
             enigo.text(text)?;
             if press_enter.unwrap_or(false) {
                 std::thread::sleep(Duration::from_millis(40));
+                if guard.is_killed() || win_hooks::human_holding_modifier() {
+                    return Err(anyhow!(
+                        "Enter final abortado (Kill Switch ou tecla modificadora pressionada)"
+                    ));
+                }
                 enigo.key(Key::Return, Direction::Click)?;
             }
             Ok(format!("Digitado: \"{}\"", truncate(text, 40)))

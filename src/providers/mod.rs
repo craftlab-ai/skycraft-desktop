@@ -9,7 +9,10 @@ use crate::safety::SafetyGuard;
 use crate::ui_tree::UiSnapshot;
 use anyhow::{Context, Result, anyhow};
 use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
+use tokio::time::{Duration, timeout};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
@@ -103,9 +106,9 @@ Responda APENAS o JSON."#
         ProviderKind::Antigravity => {
             antigravity::invoke(&binary, &prompt, &dummy_path, guard).await?
         }
-        ProviderKind::Claude => claude::invoke(&binary, &prompt, &dummy_path).await?,
-        ProviderKind::Codex => codex::invoke(&binary, &prompt, &dummy_path).await?,
-        ProviderKind::Gemini => gemini::invoke(&binary, &prompt, &dummy_path).await?,
+        ProviderKind::Claude => claude::invoke(&binary, &prompt, &dummy_path, guard).await?,
+        ProviderKind::Codex => codex::invoke(&binary, &prompt, &dummy_path, guard).await?,
+        ProviderKind::Gemini => gemini::invoke(&binary, &prompt, &dummy_path, guard).await?,
     };
 
     parse_decision(&raw)
@@ -129,9 +132,9 @@ pub async fn request_next_action(
         ProviderKind::Antigravity => {
             antigravity::invoke(&binary, &prompt, &ctx.frame.path, guard).await?
         }
-        ProviderKind::Claude => claude::invoke(&binary, &prompt, &ctx.frame.path).await?,
-        ProviderKind::Codex => codex::invoke(&binary, &prompt, &ctx.frame.path).await?,
-        ProviderKind::Gemini => gemini::invoke(&binary, &prompt, &ctx.frame.path).await?,
+        ProviderKind::Claude => claude::invoke(&binary, &prompt, &ctx.frame.path, guard).await?,
+        ProviderKind::Codex => codex::invoke(&binary, &prompt, &ctx.frame.path, guard).await?,
+        ProviderKind::Gemini => gemini::invoke(&binary, &prompt, &ctx.frame.path, guard).await?,
     };
 
     parse_decision(&raw)
@@ -239,21 +242,129 @@ pub fn build_hidden_command(binary: &Path, args: &[String]) -> Command {
     cmd
 }
 
-/// Extracts and deserializes the JSON decision even if wrapped in markdown code fences.
+/// Runs a one-shot CLI subprocess with `kill_on_drop(true)`, 45s timeout, and immediate
+/// `tokio::select!` cancellation whenever `guard.is_killed()` triggers.
+pub async fn run_cancellable_cli(
+    mut cmd: Command,
+    stdin_payload: &str,
+    guard: &SafetyGuard,
+    label: &str,
+) -> Result<String> {
+    if guard.is_killed() {
+        return Err(anyhow!("Interrompido pelo usuário"));
+    }
+
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    let mut child = cmd
+        .spawn()
+        .with_context(|| format!("Falha ao iniciar processo do {label} CLI"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(stdin_payload.as_bytes())
+            .await
+            .with_context(|| format!("Falha ao enviar prompt para stdin do {label}"))?;
+        drop(stdin);
+    }
+
+    let kill_wait = async {
+        while !guard.is_killed() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    };
+
+    let output = tokio::select! {
+        res = timeout(Duration::from_secs(45), child.wait_with_output()) => {
+            match res {
+                Ok(Ok(out)) => out,
+                Ok(Err(e)) => return Err(anyhow!("Erro aguardando {label} CLI: {e}")),
+                Err(_) => return Err(anyhow!("Timeout (45s) aguardando resposta do {label} CLI")),
+            }
+        }
+        _ = kill_wait => {
+            // `child` is dropped with `kill_on_drop(true)`
+            return Err(anyhow!("Interrompido pelo usuário"));
+        }
+    };
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        return Err(anyhow!(
+            "{label} CLI falhou ({}): {} {}",
+            output.status,
+            stderr.trim(),
+            stdout.trim()
+        ));
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).to_string())
+}
+
+/// Extracts and deserializes `AgentDecision` even if the model wraps it in markdown fences
+/// or includes extra prose containing `{}` characters before/after the JSON.
 pub fn parse_decision(raw: &str) -> Result<AgentDecision> {
     let trimmed = raw.trim();
     if let Ok(direct) = serde_json::from_str::<AgentDecision>(trimmed) {
         return Ok(direct);
     }
 
-    let start = trimmed
-        .find('{')
-        .ok_or_else(|| anyhow!("Resposta da IA não contém JSON válido: {trimmed}"))?;
-    let end = trimmed
-        .rfind('}')
-        .ok_or_else(|| anyhow!("JSON incompleto na resposta da IA: {trimmed}"))?;
+    // 1. Try fenced ```json ... ``` blocks first
+    if let Some(fence_start) = trimmed.find("```json") {
+        let after = &trimmed[fence_start + 7..];
+        if let Some(fence_end) = after.find("```") {
+            let candidate = after[..fence_end].trim();
+            if let Ok(parsed) = serde_json::from_str::<AgentDecision>(candidate) {
+                return Ok(parsed);
+            }
+        }
+    }
 
-    let slice = &trimmed[start..=end];
-    serde_json::from_str::<AgentDecision>(slice)
-        .with_context(|| format!("Falha ao interpretar JSON da IA:\n{slice}"))
+    // 2. Scan balanced `{ ... }` objects respecting string quotes & escapes
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'{' {
+            let mut depth = 0usize;
+            let mut in_str = false;
+            let mut escaped = false;
+            let mut j = i;
+            while j < bytes.len() {
+                let b = bytes[j];
+                if in_str {
+                    if escaped {
+                        escaped = false;
+                    } else if b == b'\\' {
+                        escaped = true;
+                    } else if b == b'"' {
+                        in_str = false;
+                    }
+                } else {
+                    match b {
+                        b'"' => in_str = true,
+                        b'{' => depth += 1,
+                        b'}' => {
+                            depth = depth.saturating_sub(1);
+                            if depth == 0 {
+                                let slice = &trimmed[i..=j];
+                                if let Ok(parsed) = serde_json::from_str::<AgentDecision>(slice) {
+                                    return Ok(parsed);
+                                }
+                                break;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                j += 1;
+            }
+        }
+        i += 1;
+    }
+
+    Err(anyhow!("Resposta da IA não contém JSON válido: {trimmed}"))
 }

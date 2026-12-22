@@ -87,6 +87,28 @@ impl SafetyGuard {
                 }
                 None
             }
+            DesktopAction::UiClick { name } => {
+                let l = name.to_lowercase();
+                let risky_buttons = [
+                    "excluir",
+                    "apagar",
+                    "deletar",
+                    "delete",
+                    "remover",
+                    "enviar",
+                    "send",
+                    "pagar",
+                    "comprar",
+                    "finalizar compra",
+                    "formatar",
+                    "desligar",
+                    "reiniciar",
+                ];
+                if risky_buttons.iter().any(|kw| l.contains(kw)) {
+                    return Some(format!("Clicar no botão sensível \"{name}\""));
+                }
+                None
+            }
             _ => None,
         }
     }
