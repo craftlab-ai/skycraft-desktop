@@ -1,0 +1,10 @@
+/target
+Cargo.lock
+*.pdb
+*.log
+.env
+.env.*
+skycraft_frame.jpg
+skycraft_codex_out.txt
+.DS_Store
+Thumbs.db

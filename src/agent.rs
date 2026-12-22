@@ -1,0 +1,357 @@
+use crate::capture;
+use crate::control::{self, DesktopAction};
+use crate::fast_commands;
+use crate::providers::{self, ProviderKind, StepContext};
+use crate::safety::SafetyGuard;
+use crate::ui_tree;
+use eframe::egui;
+use std::sync::{
+    Arc,
+    atomic::AtomicBool,
+    mpsc::Sender,
+};
+use std::time::Duration;
+use tokio::sync::oneshot;
+
+#[derive(Debug)]
+pub enum AgentEvent {
+    VoiceLoading(String),
+    VoiceReady,
+    VoiceTranscribing,
+    VoiceTranscript(String),
+    Thinking(String),
+    Acting(String),
+    ConfirmationRequired {
+        prompt: String,
+        respond_tx: oneshot::Sender<bool>,
+    },
+    Log(String),
+    Finished(String),
+    Error(String),
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_goal(
+    run_id: u64,
+    goal: String,
+    provider: ProviderKind,
+    max_steps: usize,
+    conversation_memory: Vec<String>,
+    guard: SafetyGuard,
+    agent_acting: Arc<AtomicBool>,
+    tx: Sender<(u64, AgentEvent)>,
+    egui_ctx: egui::Context,
+) {
+    let emit = |ev: AgentEvent| {
+        let _ = tx.send((run_id, ev));
+        egui_ctx.request_repaint();
+    };
+
+    emit(AgentEvent::Log(format!(
+        "Voz -> {} | \"{}\"",
+        provider.label(),
+        goal
+    )));
+
+    // 0. Instant local Rust command router (< 5ms, zero AI call)
+    if let Some(instant_reply) = fast_commands::try_execute_instant(&goal, &guard) {
+        emit(AgentEvent::Log(format!("[Instantâneo] {instant_reply}")));
+        emit(AgentEvent::Finished(instant_reply));
+        return;
+    }
+
+    let mut history: Vec<String> = conversation_memory;
+
+    // 1. Fast conversational path: skip screen capture + UI tree if pure chat/question
+    if is_likely_pure_chat(&goal) {
+        emit(AgentEvent::Thinking("Respondendo...".into()));
+        if let Ok(decision) = providers::request_fast_chat(provider, &goal, &history, &guard).await
+        {
+            if guard.is_killed() {
+                return;
+            }
+            let (_thought, actions, _, _) = decision.into_action_list();
+            if let Some(DesktopAction::Reply { message } | DesktopAction::Done { message }) =
+                actions.first()
+            {
+                emit(AgentEvent::Finished(message.clone()));
+                return;
+            }
+        }
+    }
+
+    let mut no_change_streak = 0usize;
+
+    for step in 1..=max_steps {
+        if guard.is_killed() {
+            emit(AgentEvent::Error("Interrompido.".into()));
+            return;
+        }
+
+        emit(AgentEvent::Thinking(format!(
+            "Vendo tela ({step}/{max_steps})..."
+        )));
+
+        // Inspect UI tree FIRST so detected password field rects are black-masked in the screenshot
+        let ui_snapshot = match tokio::task::spawn_blocking(|| ui_tree::snapshot_active_ui(45))
+            .await
+        {
+            Ok(Ok(s)) => s,
+            _ => ui_tree::UiSnapshot {
+                active_window: "Desconhecida".into(),
+                elements: Vec::new(),
+                password_rects: Vec::new(),
+            },
+        };
+
+        if guard.is_sensitive_window(&ui_snapshot.active_window) {
+            emit(AgentEvent::Error(format!(
+                "Privacidade: janela sensível (\"{}\").",
+                ui_snapshot.active_window
+            )));
+            return;
+        }
+
+        let pw_rects = ui_snapshot.password_rects.clone();
+        let frame = match tokio::task::spawn_blocking(move || {
+            capture::capture_primary_screen(&pw_rects)
+        })
+        .await
+        {
+            Ok(Ok(f)) => f,
+            Ok(Err(e)) => {
+                emit(AgentEvent::Error(format!("Erro captura: {e}")));
+                return;
+            }
+            Err(e) => {
+                emit(AgentEvent::Error(format!("Erro interno captura: {e}")));
+                return;
+            }
+        };
+
+        emit(AgentEvent::Thinking(format!(
+            "Pensando ({})...",
+            provider.label()
+        )));
+
+        let step_ctx = StepContext {
+            goal: &goal,
+            step_index: step,
+            max_steps,
+            frame: &frame,
+            ui_snapshot: &ui_snapshot,
+            history: &history,
+        };
+
+        let decision = match providers::request_next_action(provider, &step_ctx, &guard).await {
+            Ok(d) => d,
+            Err(e) => {
+                emit(AgentEvent::Error(format!("Erro IA: {e}")));
+                return;
+            }
+        };
+
+        if guard.is_killed() {
+            emit(AgentEvent::Error("Interrompido.".into()));
+            return;
+        }
+
+        let (thought, actions, ai_needs_confirm, ai_confirm_prompt) = decision.into_action_list();
+        emit(AgentEvent::Log(format!("[{step}] {thought}")));
+
+        if actions.is_empty() {
+            emit(AgentEvent::Finished(thought));
+            return;
+        }
+
+        // Check if any action in the batch requires safety confirmation
+        let detected_risk = actions
+            .iter()
+            .find_map(|a| guard.detect_risky_action(a));
+
+        if ai_needs_confirm || detected_risk.is_some() {
+            let prompt_msg = ai_confirm_prompt
+                .or(detected_risk)
+                .unwrap_or_else(|| thought.clone());
+
+            let (resp_tx, resp_rx) = oneshot::channel::<bool>();
+            emit(AgentEvent::ConfirmationRequired {
+                prompt: prompt_msg.clone(),
+                respond_tx: resp_tx,
+            });
+
+            match resp_rx.await {
+                Ok(true) => {
+                    emit(AgentEvent::Log(format!("Confirmado: {prompt_msg}")));
+                }
+                _ => {
+                    emit(AgentEvent::Error(
+                        "Ação crítica cancelada pelo usuário.".into(),
+                    ));
+                    return;
+                }
+            }
+        }
+
+        let mut did_mutate = false;
+        let mut pending_done: Option<String> = None;
+        let bounds = Some((frame.screen_width, frame.screen_height));
+
+        for action in actions {
+            if guard.is_killed() {
+                emit(AgentEvent::Error(
+                    "Interrompido (mouse/teclado humano ou Kill Switch).".into(),
+                ));
+                return;
+            }
+
+            match &action {
+                DesktopAction::Reply { message } => {
+                    emit(AgentEvent::Finished(message.clone()));
+                    return;
+                }
+                DesktopAction::Done { message } => {
+                    // Defer Done until post-action visual verification if we mutated the screen
+                    if did_mutate {
+                        pending_done = Some(message.clone());
+                        break;
+                    } else {
+                        emit(AgentEvent::Finished(message.clone()));
+                        return;
+                    }
+                }
+                _ => {}
+            }
+
+            if action.is_mutating() {
+                did_mutate = true;
+            }
+
+            emit(AgentEvent::Acting(thought.clone()));
+
+            let action_clone = action.clone();
+            let guard_clone = guard.clone();
+            let acting_clone = agent_acting.clone();
+            let exec_result = tokio::task::spawn_blocking(move || {
+                control::execute_action(&action_clone, &guard_clone, bounds, Some(&acting_clone))
+            })
+            .await;
+
+            match exec_result {
+                Ok(Ok(summary)) => {
+                    emit(AgentEvent::Log(format!("[{step}] -> {summary}")));
+                    history.push(format!("Passo {step}: {summary}"));
+                }
+                Ok(Err(e)) => {
+                    emit(AgentEvent::Error(format!("Falha na ação: {e}")));
+                    return;
+                }
+                Err(e) => {
+                    emit(AgentEvent::Error(format!("Erro thread controle: {e}")));
+                    return;
+                }
+            }
+
+            tokio::time::sleep(Duration::from_millis(120)).await;
+        }
+
+        // Dense 256x160 post-action visual verification + false-done rejection + stuck-loop guard
+        if did_mutate {
+            tokio::time::sleep(Duration::from_millis(280)).await;
+            let after_frame = tokio::task::spawn_blocking(|| capture::capture_primary_screen(&[]))
+                .await
+                .ok()
+                .and_then(|r| r.ok());
+
+            let visual_changed = after_frame
+                .as_ref()
+                .map(|af| capture::frame_changed(&frame.luma_grid, &af.luma_grid))
+                .unwrap_or(true);
+
+            if !visual_changed {
+                no_change_streak += 1;
+                emit(AgentEvent::Log(format!(
+                    "[Verificação 256x160] Nenhuma mudança visual detectada ({no_change_streak}/3)."
+                )));
+                if no_change_streak >= 3 {
+                    emit(AgentEvent::Error(
+                        "Loop travado: a tela não respondeu após 3 tentativas.".into(),
+                    ));
+                    return;
+                }
+                history.push(
+                    "AVISO VISUAL: A tela NÃO mudou após a última ação. Não diga 'done' ainda; tente clicar diretamente no elemento alvo ou usar ui_click.".into(),
+                );
+                // Reject premature `Done` and continue loop so AI can recover!
+                continue;
+            } else {
+                no_change_streak = 0;
+                if let Some(done_msg) = pending_done {
+                    emit(AgentEvent::Finished(done_msg));
+                    return;
+                }
+            }
+        } else if let Some(done_msg) = pending_done {
+            emit(AgentEvent::Finished(done_msg));
+            return;
+        }
+    }
+
+    emit(AgentEvent::Finished(format!(
+        "Concluído ({max_steps} passos)."
+    )));
+}
+
+fn is_likely_pure_chat(goal: &str) -> bool {
+    let lower = goal.to_lowercase();
+    let action_verbs = [
+        "abre",
+        "abra",
+        "abrir",
+        "fecha",
+        "feche",
+        "fechar",
+        "clica",
+        "clique",
+        "clicar",
+        "digita",
+        "digite",
+        "escreva",
+        "escreve",
+        "pesquisa",
+        "pesquise",
+        "busca",
+        "busque",
+        "mostra",
+        "mostre",
+        "olha",
+        "olhe",
+        "veja",
+        "tela",
+        "janela",
+        "arquivo",
+        "pasta",
+        "navegador",
+        "chrome",
+        "edge",
+        "bloco",
+        "notepad",
+        "whatsapp",
+        "youtube",
+        "spotify",
+        "manda",
+        "envia",
+        "envie",
+        "apaga",
+        "delete",
+        "exclui",
+        "rola",
+        "desce",
+        "sobe",
+        "minimiza",
+        "maximiza",
+        "copia",
+        "cola",
+    ];
+    !action_verbs.iter().any(|v| lower.contains(v))
+}

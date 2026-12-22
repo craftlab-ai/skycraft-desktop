@@ -1,0 +1,33 @@
+[package]
+name = "skycraft"
+version = "0.1.0"
+edition = "2024"
+description = "100% Rust voice-driven floating orb desktop AI agent (Sky style + Orca subscription CLIs)"
+
+[dependencies]
+anyhow = "1"
+candle-core = "0.8"
+candle-nn = "0.8"
+candle-transformers = "0.8"
+chrono = "0.4"
+cpal = "0.15"
+eframe = { version = "0.31", default-features = true }
+enigo = "0.3"
+global-hotkey = "0.6"
+hf-hub = "0.4"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokenizers = { version = "0.21", default-features = false, features = ["onig"] }
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sync", "time", "io-util"] }
+tts = "0.26"
+uiautomation = "0.18"
+which = "7"
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse"] }
+xcap = "0.6"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+strip = true

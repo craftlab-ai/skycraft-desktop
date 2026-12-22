@@ -1,0 +1,258 @@
+use anyhow::{Context, Result, anyhow};
+use candle_core::{Device, IndexOp, Tensor};
+use candle_nn::VarBuilder;
+use candle_transformers::models::whisper::{self as m, Config, audio};
+use hf_hub::{Repo, RepoType, api::sync::Api};
+use tokenizers::Tokenizer;
+
+pub struct LocalWhisper {
+    model: m::model::Whisper,
+    tokenizer: Tokenizer,
+    config: Config,
+    mel_filters: Vec<f32>,
+    device: Device,
+    sot_token: u32,
+    pt_token: u32,
+    transcribe_token: u32,
+    no_timestamps_token: u32,
+    eot_token: u32,
+}
+
+impl LocalWhisper {
+    /// Downloads (first run only, cached in ~/.cache/huggingface) and loads `openai/whisper-tiny`
+    /// for 2x-3x faster CPU transcription in Portuguese.
+    pub fn load() -> Result<Self> {
+        let device = Device::Cpu;
+        let api = Api::new().context("Falha ao iniciar HuggingFace Hub API")?;
+        let repo = api.repo(Repo::with_revision(
+            "openai/whisper-tiny".to_string(),
+            RepoType::Model,
+            "main".to_string(),
+        ));
+
+        let config_path = repo
+            .get("config.json")
+            .context("Falha ao baixar config.json do Whisper")?;
+        let tokenizer_path = repo
+            .get("tokenizer.json")
+            .context("Falha ao baixar tokenizer.json do Whisper")?;
+        let weights_path = repo
+            .get("model.safetensors")
+            .context("Falha ao baixar model.safetensors do Whisper")?;
+
+        let config_str = std::fs::read_to_string(&config_path)?;
+        let config: Config = serde_json::from_str(&config_str)?;
+        let tokenizer = Tokenizer::from_file(&tokenizer_path)
+            .map_err(|e| anyhow!("Falha ao carregar tokenizer do Whisper: {e}"))?;
+
+        let vb = unsafe {
+            VarBuilder::from_mmaped_safetensors(&[weights_path], m::DTYPE, &device)
+                .context("Falha ao mapear pesos do Whisper")?
+        };
+        let model = m::model::Whisper::load(&vb, config.clone())
+            .context("Falha ao carregar modelo Whisper")?;
+
+        let mel_filters = build_mel_filters(16_000, m::N_FFT, config.num_mel_bins);
+
+        let token_id = |tok: &str| -> Result<u32> {
+            tokenizer
+                .token_to_id(tok)
+                .ok_or_else(|| anyhow!("Token Whisper ausente: {tok}"))
+        };
+
+        let sot_token = token_id(m::SOT_TOKEN)?;
+        let pt_token = token_id("<|pt|>")?;
+        let transcribe_token = token_id(m::TRANSCRIBE_TOKEN)?;
+        let no_timestamps_token = token_id(m::NO_TIMESTAMPS_TOKEN)?;
+        let eot_token = token_id(m::EOT_TOKEN)?;
+
+        Ok(Self {
+            model,
+            tokenizer,
+            config,
+            mel_filters,
+            device,
+            sot_token,
+            pt_token,
+            transcribe_token,
+            no_timestamps_token,
+            eot_token,
+        })
+    }
+
+    /// Transcribes a 16 kHz mono f32 PCM utterance into Portuguese text.
+    pub fn transcribe_pt(&mut self, pcm_16k: &[f32]) -> Result<String> {
+        if pcm_16k.len() < 4000 {
+            return Ok(String::new());
+        }
+
+        // Pad or truncate raw PCM to exact 30s (480,000 samples) BEFORE computing log-mel,
+        // so silence becomes true silence in log-mel space instead of 0.0 noise.
+        let target_samples = m::CHUNK_LENGTH * m::SAMPLE_RATE;
+        let mut padded_pcm = vec![0.0_f32; target_samples];
+        let copy_len = pcm_16k.len().min(target_samples);
+        padded_pcm[..copy_len].copy_from_slice(&pcm_16k[..copy_len]);
+
+        let mel = audio::pcm_to_mel(&self.config, &padded_pcm, &self.mel_filters);
+        let n_mels = self.config.num_mel_bins;
+        let n_frames = (mel.len() / n_mels).min(m::N_FRAMES);
+
+        let mut mel_window = vec![-1.0_f32; n_mels * m::N_FRAMES];
+        for m_idx in 0..n_mels {
+            let src_start = m_idx * (mel.len() / n_mels);
+            let dst_start = m_idx * m::N_FRAMES;
+            mel_window[dst_start..dst_start + n_frames]
+                .copy_from_slice(&mel[src_start..src_start + n_frames]);
+        }
+        let mel_tensor = Tensor::from_vec(mel_window, (1, n_mels, m::N_FRAMES), &self.device)?;
+
+        let audio_features = self.model.encoder.forward(&mel_tensor, true)?;
+
+        let mut tokens = vec![
+            self.sot_token,
+            self.pt_token,
+            self.transcribe_token,
+            self.no_timestamps_token,
+        ];
+        let mut generated: Vec<u32> = Vec::new();
+        let max_decode_steps = 80;
+        let mut repeat_count = 0usize;
+        let mut last_tok: Option<u32> = None;
+
+        for step in 0..max_decode_steps {
+            // In candle-transformers Whisper, `flush_kv_cache` caches encoder cross-attention,
+            // while the decoder expects the full token sequence on each step.
+            let tokens_t = Tensor::new(tokens.as_slice(), &self.device)?.unsqueeze(0)?;
+            let ys = self
+                .model
+                .decoder
+                .forward(&tokens_t, &audio_features, step == 0)?;
+            let (_, seq_len, _) = ys.dims3()?;
+            let logits = self
+                .model
+                .decoder
+                .final_linear(&ys.i((..1, seq_len - 1..))?)?
+                .i(0)?
+                .i(0)?;
+
+            let next_token = logits.argmax(0)?.to_scalar::<u32>()?;
+            if next_token == self.eot_token {
+                break;
+            }
+            if last_tok == Some(next_token) {
+                repeat_count += 1;
+                if repeat_count >= 4 {
+                    break;
+                }
+            } else {
+                last_tok = Some(next_token);
+                repeat_count = 1;
+            }
+            tokens.push(next_token);
+            generated.push(next_token);
+        }
+
+        let text = self
+            .tokenizer
+            .decode(&generated, true)
+            .map_err(|e| anyhow!("Erro ao decodificar tokens Whisper: {e}"))?;
+
+        Ok(clean_transcript(&text))
+    }
+}
+
+fn clean_transcript(raw: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() < 3 {
+        return String::new();
+    }
+    let lower = trimmed.to_lowercase();
+    // Filter common Whisper hallucinations on background noise/silence
+    let hallucinations = [
+        "obrigado.",
+        "obrigado",
+        "obrigada.",
+        "obrigada",
+        "legendas pela comunidade",
+        "amara.org",
+        "inscreva-se",
+        "[música]",
+        "(música)",
+        "música",
+        "...",
+    ];
+    if hallucinations.iter().any(|h| lower == *h) {
+        return String::new();
+    }
+    // Reject repetitive gibberish (e.g. "T T T T T")
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    if words.len() >= 4 {
+        let single_char_words = words.iter().filter(|w| w.chars().count() <= 1).count();
+        if single_char_words * 2 >= words.len() {
+            return String::new();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Generates Slaney-normalized Mel filterbank matching OpenAI Whisper / librosa.filters.mel.
+fn build_mel_filters(sample_rate: usize, n_fft: usize, n_mels: usize) -> Vec<f32> {
+    let n_freqs = n_fft / 2 + 1;
+    let f_min = 0.0_f64;
+    let f_max = (sample_rate as f64) / 2.0;
+
+    let hz_to_mel = |hz: f64| -> f64 {
+        let f_sp = 200.0 / 3.0;
+        let min_log_hz = 1000.0;
+        let min_log_mel = min_log_hz / f_sp;
+        let logstep = (6.4_f64).ln() / 27.0;
+        if hz >= min_log_hz {
+            min_log_mel + (hz / min_log_hz).ln() / logstep
+        } else {
+            hz / f_sp
+        }
+    };
+
+    let mel_to_hz = |mel: f64| -> f64 {
+        let f_sp = 200.0 / 3.0;
+        let min_log_hz = 1000.0;
+        let min_log_mel = min_log_hz / f_sp;
+        let logstep = (6.4_f64).ln() / 27.0;
+        if mel >= min_log_mel {
+            min_log_hz * (logstep * (mel - min_log_mel)).exp()
+        } else {
+            mel * f_sp
+        }
+    };
+
+    let mel_min = hz_to_mel(f_min);
+    let mel_max = hz_to_mel(f_max);
+
+    let mut mel_pts = Vec::with_capacity(n_mels + 2);
+    for i in 0..(n_mels + 2) {
+        let m = mel_min + (mel_max - mel_min) * (i as f64) / ((n_mels + 1) as f64);
+        mel_pts.push(mel_to_hz(m));
+    }
+
+    let mut fft_freqs = Vec::with_capacity(n_freqs);
+    for i in 0..n_freqs {
+        fft_freqs.push((sample_rate as f64) * (i as f64) / (n_fft as f64));
+    }
+
+    let mut weights = vec![0.0_f32; n_mels * n_freqs];
+    for m in 0..n_mels {
+        let f_left = mel_pts[m];
+        let f_center = mel_pts[m + 1];
+        let f_right = mel_pts[m + 2];
+        let enorm = 2.0 / (f_right - f_left);
+
+        for (k, &freq) in fft_freqs.iter().enumerate() {
+            let lower = (freq - f_left) / (f_center - f_left);
+            let upper = (f_right - freq) / (f_right - f_center);
+            let val = lower.min(upper).max(0.0) * enorm;
+            weights[m * n_freqs + k] = val as f32;
+        }
+    }
+
+    weights
+}
