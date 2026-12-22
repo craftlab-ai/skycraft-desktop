@@ -1,0 +1,17 @@
+{
+  "skycraft-harness-guard": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "write_file|edit_file|run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell -NoProfile -ExecutionPolicy Bypass -File ..\\scripts\\hook_guard.ps1",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

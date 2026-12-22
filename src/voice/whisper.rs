@@ -278,3 +278,22 @@ fn build_mel_filters(sample_rate: usize, n_fft: usize, n_mels: usize) -> Vec<f32
 
     weights
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detect_ngram_cycle_catches_repeating_loops() {
+        assert_eq!(detect_ngram_cycle(&[10, 20, 10, 20, 10, 20]), Some(2));
+        assert_eq!(detect_ngram_cycle(&[1, 2, 3, 1, 2, 3, 1, 2, 3]), Some(3));
+        assert_eq!(detect_ngram_cycle(&[1, 2, 3, 4, 5, 6]), None);
+    }
+
+    #[test]
+    fn clean_transcript_filters_hallucinations_and_gibberish() {
+        assert_eq!(clean_transcript("Obrigado."), "");
+        assert_eq!(clean_transcript("T T T T T T"), "");
+        assert_eq!(clean_transcript("Abre a calculadora"), "Abre a calculadora");
+    }
+}

@@ -322,3 +322,26 @@ fn sanitize_for_speech(raw: &str) -> String {
         trimmed.to_string()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sanitize_strips_urls_markdown_and_leading_dash() {
+        let raw = "- **Pronto!** Veja em https://example.com/abc e `codigo`\nLinha 2";
+        let clean = sanitize_for_speech(raw);
+        assert!(!clean.contains("https://"));
+        assert!(!clean.contains("**"));
+        assert!(!clean.starts_with('-'));
+        assert!(clean.contains("Pronto!"));
+    }
+
+    #[test]
+    fn sanitize_truncates_long_text() {
+        let long = "a".repeat(500);
+        let clean = sanitize_for_speech(&long);
+        assert!(clean.ends_with("..."));
+        assert!(clean.chars().count() <= 423);
+    }
+}

@@ -55,21 +55,7 @@ pub fn capture_primary_screen(password_rects: &[(i32, i32, i32, i32)]) -> Result
     let mut rgb = resized.to_rgb8();
 
     // Fail-closed privacy: paint solid black (+6px safety padding) over every detected password field
-    if !password_rects.is_empty() {
-        let sx = rgb.width() as f32 / screen_width.max(1) as f32;
-        let sy = rgb.height() as f32 / screen_height.max(1) as f32;
-        for &(l, t, r, b) in password_rects {
-            let x0 = (((l - 6) as f32 * sx).floor().max(0.0) as u32).min(rgb.width());
-            let y0 = (((t - 6) as f32 * sy).floor().max(0.0) as u32).min(rgb.height());
-            let x1 = (((r + 6) as f32 * sx).ceil().max(0.0) as u32).min(rgb.width());
-            let y1 = (((b + 6) as f32 * sy).ceil().max(0.0) as u32).min(rgb.height());
-            for py in y0..y1 {
-                for px in x0..x1 {
-                    rgb.put_pixel(px, py, Rgb([0, 0, 0]));
-                }
-            }
-        }
-    }
+    mask_password_rects(&mut rgb, screen_width, screen_height, password_rects);
 
     let path = std::env::temp_dir().join("skycraft_frame.jpg");
     rgb.save_with_format(&path, image::ImageFormat::Jpeg)
@@ -81,6 +67,31 @@ pub fn capture_primary_screen(password_rects: &[(i32, i32, i32, i32)]) -> Result
         screen_height,
         luma_grid,
     })
+}
+
+/// Paints solid black (+6px safety padding) over every detected password field rectangle.
+pub fn mask_password_rects(
+    rgb: &mut image::RgbImage,
+    screen_width: u32,
+    screen_height: u32,
+    password_rects: &[(i32, i32, i32, i32)],
+) {
+    if password_rects.is_empty() {
+        return;
+    }
+    let sx = rgb.width() as f32 / screen_width.max(1) as f32;
+    let sy = rgb.height() as f32 / screen_height.max(1) as f32;
+    for &(l, t, r, b) in password_rects {
+        let x0 = (((l - 6) as f32 * sx).floor().max(0.0) as u32).min(rgb.width());
+        let y0 = (((t - 6) as f32 * sy).floor().max(0.0) as u32).min(rgb.height());
+        let x1 = (((r + 6) as f32 * sx).ceil().max(0.0) as u32).min(rgb.width());
+        let y1 = (((b + 6) as f32 * sy).ceil().max(0.0) as u32).min(rgb.height());
+        for py in y0..y1 {
+            for px in x0..x1 {
+                rgb.put_pixel(px, py, Rgb([0, 0, 0]));
+            }
+        }
+    }
 }
 
 /// Returns true if the dense 256x160 luminance grid shows real visual change between two frames.
@@ -98,4 +109,36 @@ pub fn frame_changed(prev: &[u8], curr: &[u8]) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_changed_ignores_minor_noise_and_detects_real_diff() {
+        let base = vec![100u8; 64];
+        let mut tiny_noise = base.clone();
+        tiny_noise[0] = 108;
+        tiny_noise[1] = 95;
+        assert!(!frame_changed(&base, &tiny_noise));
+
+        let mut changed = base.clone();
+        for px in changed.iter_mut().take(4) {
+            *px = 140;
+        }
+        assert!(frame_changed(&base, &changed));
+    }
+
+    #[test]
+    fn mask_password_rects_paints_black_with_safety_padding() {
+        let mut img = image::RgbImage::from_pixel(100, 100, Rgb([255, 255, 255]));
+        mask_password_rects(&mut img, 100, 100, &[(20, 20, 40, 30)]);
+        // Inside rect and within +6px padding must be pure black
+        assert_eq!(*img.get_pixel(30, 25), Rgb([0, 0, 0]));
+        assert_eq!(*img.get_pixel(15, 15), Rgb([0, 0, 0]));
+        assert_eq!(*img.get_pixel(45, 35), Rgb([0, 0, 0]));
+        // Far outside must remain untouched
+        assert_eq!(*img.get_pixel(90, 90), Rgb([255, 255, 255]));
+    }
 }

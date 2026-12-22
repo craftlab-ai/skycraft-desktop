@@ -20,15 +20,19 @@ Agente desktop de voz e controle de computador **100% em Rust** para Windows (`e
 - **Whisper (`candle`):** Sempre preencher silêncio no PCM *antes* de `pcm_to_mel` e passar `&tokens` completo em `decoder.forward`.
 
 ## Comandos de Verificação (Obrigatório antes de concluir)
-- Guardrail completo (clippy + scan anti-segredos + build): `powershell -ExecutionPolicy Bypass -File .\scripts\verify.ps1`
+- Guardrail completo (scan anti-segredos + `cargo test` + `clippy` + build release): `powershell -ExecutionPolicy Bypass -File .\scripts\verify.ps1`
+- Guardrail rápido (usado no `pre-commit`): `powershell -ExecutionPolicy Bypass -File .\scripts\verify.ps1 -Quick`
+- Testes unitários: `cargo test`
 - Lint estrito: `cargo clippy --all-targets -- -D warnings`
 - Build final: `cargo build --release`
 - Rodar: `.\target\release\skycraft.exe`
 
-## Mapa de Documentos
+## Mapa de Documentos & Harness
 - Escopo e regras de negócio: `PRD.md`
 - Andamento e decisões: `STATUS.md`
 - Histórico de bugs e correções: `docs/BUGS_E_CORRECOES.md`
 - Roadmap técnico: `docs/ROADMAP_E_CRITICOS.md` e `docs/ANALISE_FREEFALL_VS_SKYCRAFT.md`
+- Regras modulares: `.agents/rules/win32-audio.md` e `.agents/rules/privacy-safety.md`
+- Guardrails mecânicos: `.agents/hooks.json`, `scripts/hook_guard.ps1`, `.githooks/pre-commit` e `.github/workflows/ci.yml`
 - Skill local de release: `.agents/skills/release-skycraft/SKILL.md`
 - Ao encerrar qualquer entrega ou bugfix, atualize `STATUS.md` e `docs/BUGS_E_CORRECOES.md`.

@@ -113,3 +113,75 @@ impl SafetyGuard {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn kill_switch_toggles_cleanly() {
+        let guard = SafetyGuard::default();
+        assert!(!guard.is_killed());
+        guard.trigger_kill();
+        assert!(guard.is_killed());
+        guard.reset();
+        assert!(!guard.is_killed());
+    }
+
+    #[test]
+    fn detects_sensitive_windows() {
+        let guard = SafetyGuard::default();
+        assert!(guard.is_sensitive_window("1Password - Cofre Pessoal"));
+        assert!(guard.is_sensitive_window("Nubank - Internet Banking"));
+        assert!(guard.is_sensitive_window("Itau Empresas"));
+        assert!(!guard.is_sensitive_window("Bloco de Notas - notas.txt"));
+    }
+
+    #[test]
+    fn detects_risky_actions_and_allows_safe_ones() {
+        let guard = SafetyGuard::default();
+        assert!(
+            guard
+                .detect_risky_action(&DesktopAction::Hotkey {
+                    keys: vec!["alt".into(), "f4".into()],
+                })
+                .is_some()
+        );
+        assert!(
+            guard
+                .detect_risky_action(&DesktopAction::Hotkey {
+                    keys: vec!["ctrl".into(), "w".into()],
+                })
+                .is_some()
+        );
+        assert!(
+            guard
+                .detect_risky_action(&DesktopAction::TypeText {
+                    text: "Remove-Item -Recurse C:\\dados".into(),
+                    press_enter: Some(true),
+                })
+                .is_some()
+        );
+        assert!(
+            guard
+                .detect_risky_action(&DesktopAction::UiClick {
+                    name: "Finalizar compra".into(),
+                })
+                .is_some()
+        );
+        assert!(
+            guard
+                .detect_risky_action(&DesktopAction::Hotkey {
+                    keys: vec!["ctrl".into(), "c".into()],
+                })
+                .is_none()
+        );
+        assert!(
+            guard
+                .detect_risky_action(&DesktopAction::UiClick {
+                    name: "Arquivo".into(),
+                })
+                .is_none()
+        );
+    }
+}

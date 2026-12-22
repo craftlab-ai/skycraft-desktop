@@ -1,0 +1,4 @@
+#!/bin/sh
+set -e
+echo "[skycraft pre-commit] Rodando guardrail anti-segredos, testes e clippy..."
+powershell -NoProfile -ExecutionPolicy Bypass -File ./scripts/verify.ps1 -Quick

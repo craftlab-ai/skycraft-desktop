@@ -220,3 +220,42 @@ fn launch_windows(target: &str) {
     }
     let _ = cmd.spawn();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn handles_cancel_words_instantly() {
+        let guard = SafetyGuard::default();
+        for phrase in ["para", "Cancela!", "esquece.", "deixa pra lá"] {
+            assert_eq!(
+                try_execute_instant(phrase, &guard).as_deref(),
+                Some("Tudo bem."),
+                "falha em: {phrase}"
+            );
+        }
+    }
+
+    #[test]
+    fn handles_time_and_date() {
+        let guard = SafetyGuard::default();
+        assert!(
+            try_execute_instant("que horas são agora?", &guard)
+                .unwrap_or_default()
+                .starts_with("Agora são ")
+        );
+        assert!(
+            try_execute_instant("que dia é hoje", &guard)
+                .unwrap_or_default()
+                .starts_with("Hoje é ")
+        );
+    }
+
+    #[test]
+    fn delegates_multistep_and_general_questions_to_ai() {
+        let guard = SafetyGuard::default();
+        assert!(try_execute_instant("abre o bloco de notas e escreve oi", &guard).is_none());
+        assert!(try_execute_instant("pesquise passagem para o Rio", &guard).is_none());
+    }
+}

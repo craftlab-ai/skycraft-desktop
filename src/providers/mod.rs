@@ -405,3 +405,24 @@ pub fn parse_decision(raw: &str) -> Result<AgentDecision> {
 
     Err(anyhow!("Resposta da IA não contém JSON válido: {trimmed}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_decision_handles_fenced_and_prose_with_braces() {
+        let fenced = "Claro! Aqui está:\n```json\n{\"thought\":\"ok\",\"actions\":[{\"type\":\"reply\",\"message\":\"Olá!\"}]}\n```";
+        let d1 = parse_decision(fenced).expect("should parse fenced json");
+        assert_eq!(d1.thought, "ok");
+
+        let noisy = "Nota {ignorar}: {\"thought\":\"com \\\"aspas\\\"\",\"actions\":[{\"type\":\"done\",\"message\":\"Pronto\"}]} fim {x}";
+        let d2 = parse_decision(noisy).expect("should parse balanced json");
+        assert!(d2.thought.contains("aspas"));
+    }
+
+    #[test]
+    fn parse_decision_rejects_plain_text() {
+        assert!(parse_decision("Apenas texto sem JSON").is_err());
+    }
+}

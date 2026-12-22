@@ -1,0 +1,37 @@
+name: Skycraft CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Secret scan
+        shell: pwsh
+        run: |
+          $hits = Select-String -Path "src\*.rs","src\*\*.rs","AGENTS.md","PRD.md","STATUS.md" -Pattern "gho_[A-Za-z0-9]{20,}|sk-[A-Za-z0-9]{20,}|AIza[0-9A-Za-z\-_]{30,}" -ErrorAction SilentlyContinue
+          if ($hits) { Write-Error "Possible secret found"; exit 1 }
+
+      - name: Run unit tests
+        run: cargo test --verbose
+
+      - name: Clippy strict
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Build release binary
+        run: cargo build --release
