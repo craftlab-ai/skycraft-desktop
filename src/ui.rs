@@ -265,6 +265,7 @@ impl SkycraftOrbApp {
         self.active_run_id = self.active_run_id.wrapping_add(1);
         self.speaker.stop();
         self.guard.trigger_kill();
+        self.confirm_shown_at = None;
         if let Some((_, tx)) = self.pending_confirm.take() {
             let _ = tx.send(false);
         }
@@ -383,6 +384,9 @@ impl SkycraftOrbApp {
                     }
                 }
                 AgentEvent::VoiceTranscript(text) => {
+                    if self.is_busy() {
+                        continue;
+                    }
                     self.push_log(format!("Você disse: \"{text}\""));
                     self.trigger_voice_goal(text, ctx);
                 }

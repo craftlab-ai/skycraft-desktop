@@ -54,15 +54,15 @@ pub fn capture_primary_screen(password_rects: &[(i32, i32, i32, i32)]) -> Result
 
     let mut rgb = resized.to_rgb8();
 
-    // Fail-closed privacy: paint solid black over every detected password field bounding box
+    // Fail-closed privacy: paint solid black (+6px safety padding) over every detected password field
     if !password_rects.is_empty() {
         let sx = rgb.width() as f32 / screen_width.max(1) as f32;
         let sy = rgb.height() as f32 / screen_height.max(1) as f32;
         for &(l, t, r, b) in password_rects {
-            let x0 = ((l as f32 * sx).floor().max(0.0) as u32).min(rgb.width());
-            let y0 = ((t as f32 * sy).floor().max(0.0) as u32).min(rgb.height());
-            let x1 = ((r as f32 * sx).ceil().max(0.0) as u32).min(rgb.width());
-            let y1 = ((b as f32 * sy).ceil().max(0.0) as u32).min(rgb.height());
+            let x0 = (((l - 6) as f32 * sx).floor().max(0.0) as u32).min(rgb.width());
+            let y0 = (((t - 6) as f32 * sy).floor().max(0.0) as u32).min(rgb.height());
+            let x1 = (((r + 6) as f32 * sx).ceil().max(0.0) as u32).min(rgb.width());
+            let y1 = (((b + 6) as f32 * sy).ceil().max(0.0) as u32).min(rgb.height());
             for py in y0..y1 {
                 for px in x0..x1 {
                     rgb.put_pixel(px, py, Rgb([0, 0, 0]));

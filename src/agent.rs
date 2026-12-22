@@ -255,6 +255,13 @@ pub async fn run_goal(
             tokio::time::sleep(Duration::from_millis(120)).await;
         }
 
+        if guard.is_killed() {
+            emit(AgentEvent::Error(
+                "Interrompido (mouse/teclado humano ou Kill Switch).".into(),
+            ));
+            return;
+        }
+
         // Dense 256x160 post-action visual verification + false-done rejection + stuck-loop guard
         if did_mutate {
             tokio::time::sleep(Duration::from_millis(280)).await;
