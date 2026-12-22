@@ -10,30 +10,79 @@ use tokio::process::{Child, ChildStdin, ChildStdout};
 use tokio::sync::Mutex;
 use tokio::time::{Duration, timeout};
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgyModel {
+    HydrogenLow,
+    HydrogenMedium,
+    NeonMedium,
+}
+
+impl AgyModel {
+    pub const ALL: [AgyModel; 3] = [
+        AgyModel::HydrogenLow,
+        AgyModel::HydrogenMedium,
+        AgyModel::NeonMedium,
+    ];
+
+    pub fn id(self) -> &'static str {
+        match self {
+            AgyModel::HydrogenLow => "gemini-4-hydrogen-low",
+            AgyModel::HydrogenMedium => "gemini-4-hydrogen-medium",
+            AgyModel::NeonMedium => "gemini-4-neon-medium",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            AgyModel::HydrogenLow => "Hydrogen Low",
+            AgyModel::HydrogenMedium => "Hydrogen Med",
+            AgyModel::NeonMedium => "Neon Med",
+        }
+    }
+}
+
 struct PersistentAgy {
+    model: AgyModel,
     child: Child,
     stdin: ChildStdin,
     stdout: BufReader<ChildStdout>,
 }
 
 static AGY_SESSION: OnceLock<Mutex<Option<PersistentAgy>>> = OnceLock::new();
+static ACTIVE_MODEL: OnceLock<std::sync::Mutex<AgyModel>> = OnceLock::new();
+
+pub fn current_model() -> AgyModel {
+    *ACTIVE_MODEL
+        .get_or_init(|| std::sync::Mutex::new(AgyModel::HydrogenLow))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+pub fn set_model(model: AgyModel) {
+    if let Ok(mut m) = ACTIVE_MODEL
+        .get_or_init(|| std::sync::Mutex::new(AgyModel::HydrogenLow))
+        .lock()
+    {
+        *m = model;
+    }
+}
 
 impl PersistentAgy {
-    async fn spawn(binary: &Path) -> Result<Self> {
+    /// Spawns `agy.exe` in persistent `stream-json` mode with full access to Antigravity's
+    /// autonomous browser (`browser_subagent`), web search, skills, MCPs, and workspace knowledge.
+    async fn spawn(binary: &Path, model: AgyModel) -> Result<Self> {
         let args = vec![
             "--model".to_string(),
-            "gemini-4-hydrogen-low".to_string(),
+            model.id().to_string(),
             "--input-format".to_string(),
             "stream-json".to_string(),
             "--output-format".to_string(),
             "stream-json".to_string(),
-            "--disable-slash-commands".to_string(),
             "--dangerously-skip-permissions".to_string(),
         ];
 
         let mut cmd = build_hidden_command(binary, &args);
-        cmd.current_dir(std::env::temp_dir())
-            .kill_on_drop(true)
+        cmd.kill_on_drop(true)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -57,13 +106,19 @@ impl PersistentAgy {
         let _ = timeout(Duration::from_secs(20), reader.read_line(&mut init_line)).await;
 
         Ok(Self {
+            model,
             child,
             stdin,
             stdout: reader,
         })
     }
 
-    async fn send_turn(&mut self, prompt: &str, guard: &SafetyGuard) -> Result<String> {
+    async fn send_turn(
+        &mut self,
+        prompt: &str,
+        guard: &SafetyGuard,
+        turn_timeout_secs: u64,
+    ) -> Result<String> {
         let payload = serde_json::json!({
             "event": "user",
             "message": {
@@ -127,10 +182,10 @@ impl PersistentAgy {
         };
 
         tokio::select! {
-            res = timeout(Duration::from_secs(45), read_fut) => {
+            res = timeout(Duration::from_secs(turn_timeout_secs), read_fut) => {
                 match res {
                     Ok(inner) => inner,
-                    Err(_) => Err(anyhow!("Timeout (45s) aguardando resposta do Hydrogen (AGY)")),
+                    Err(_) => Err(anyhow!("Timeout ({turn_timeout_secs}s) aguardando resposta do Antigravity")),
                 }
             }
             _ = kill_fut => {
@@ -140,14 +195,15 @@ impl PersistentAgy {
     }
 }
 
-/// Calls the persistent warm `agy.exe` session (`gemini-4-hydrogen-medium`) for ~1.5s turns.
-/// Cancels immediately if `guard.is_killed()` triggers mid-turn and cleanly kills the child.
-pub async fn invoke(
+/// Calls the persistent warm `agy.exe` session using the currently selected Antigravity model.
+/// Supports extended timeout (`120s`) when running full autonomous browser/skills workflows.
+pub async fn invoke_with_timeout(
     binary: &Path,
     prompt: &str,
-    _image_path: &Path,
     guard: &SafetyGuard,
+    turn_timeout_secs: u64,
 ) -> Result<String> {
+    let desired_model = current_model();
     let lock = AGY_SESSION.get_or_init(|| Mutex::new(None));
     let kill_wait = async {
         while !guard.is_killed() {
@@ -164,15 +220,22 @@ pub async fn invoke(
         return Err(anyhow!("Interrompido pelo usuário"));
     }
 
+    // If user switched Antigravity model in the UI, cleanly restart the warm session
+    if let Some(existing) = session_guard.as_ref()
+        && existing.model != desired_model
+        && let Some(mut old) = session_guard.take()
+    {
+        let _ = old.child.kill().await;
+    }
+
     if session_guard.is_none() {
-        *session_guard = Some(PersistentAgy::spawn(binary).await?);
+        *session_guard = Some(PersistentAgy::spawn(binary, desired_model).await?);
     }
 
     if let Some(session) = session_guard.as_mut() {
-        match session.send_turn(prompt, guard).await {
+        match session.send_turn(prompt, guard, turn_timeout_secs).await {
             Ok(resp) => return Ok(resp),
             Err(e) if guard.is_killed() => {
-                // Drop and kill the interrupted child so the next command starts clean
                 if let Some(mut old) = session_guard.take() {
                     let _ = old.child.kill().await;
                 }
@@ -182,8 +245,8 @@ pub async fn invoke(
                 if let Some(mut old) = session_guard.take() {
                     let _ = old.child.kill().await;
                 }
-                let mut fresh = PersistentAgy::spawn(binary).await?;
-                let resp = fresh.send_turn(prompt, guard).await?;
+                let mut fresh = PersistentAgy::spawn(binary, desired_model).await?;
+                let resp = fresh.send_turn(prompt, guard, turn_timeout_secs).await?;
                 *session_guard = Some(fresh);
                 return Ok(resp);
             }
@@ -193,14 +256,55 @@ pub async fn invoke(
     Err(anyhow!("Sessão persistente do Antigravity indisponível"))
 }
 
+pub async fn invoke(
+    binary: &Path,
+    prompt: &str,
+    _image_path: &Path,
+    guard: &SafetyGuard,
+) -> Result<String> {
+    invoke_with_timeout(binary, prompt, guard, 45).await
+}
+
+/// Checks real Antigravity subscription login & quota status via `agy usage`.
+pub async fn check_auth_status(binary: &Path) -> String {
+    let args = vec!["usage".to_string()];
+    let mut cmd = build_hidden_command(binary, &args);
+    cmd.kill_on_drop(true)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    match timeout(Duration::from_secs(12), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let first = text
+                .lines()
+                .map(str::trim)
+                .find(|l| !l.is_empty())
+                .unwrap_or("Conta Antigravity conectada");
+            format!("Assinatura ativa: {first}")
+        }
+        Ok(Ok(_)) => "Não autenticado — clique em Conectar Antigravity".to_string(),
+        _ => "Não foi possível verificar `agy usage`".to_string(),
+    }
+}
+
+/// Opens the official `agy login` OAuth flow so the user can reconnect their Antigravity account.
+pub fn launch_login(binary: &Path) {
+    let mut cmd = std::process::Command::new(binary);
+    cmd.arg("login");
+    let _ = cmd.spawn();
+}
+
 /// Pre-warms the persistent `agy.exe` session in the background at app startup
 /// WITHOUT holding the session Mutex during spawn, so user cancels never block.
 pub async fn prewarm_session(binary: &Path) {
+    let desired_model = current_model();
     let lock = AGY_SESSION.get_or_init(|| Mutex::new(None));
     if lock.lock().await.is_some() {
         return;
     }
-    if let Ok(mut session) = PersistentAgy::spawn(binary).await {
+    if let Ok(mut session) = PersistentAgy::spawn(binary, desired_model).await {
         let mut session_guard = lock.lock().await;
         if session_guard.is_none() {
             *session_guard = Some(session);

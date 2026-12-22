@@ -64,6 +64,43 @@ pub struct StepContext<'a> {
     pub history: &'a [String],
 }
 
+/// Full Antigravity Power Mode: lets `agy.exe` use its entire native toolset
+/// (autonomous browser `browser_subagent`, `open_browser_url`, `search_web`, skills, MCPs,
+/// file tools, terminal) and return a concise natural Portuguese spoken response.
+pub async fn request_antigravity_full(
+    goal: &str,
+    history: &[String],
+    guard: &SafetyGuard,
+) -> Result<String> {
+    let binary = ProviderKind::Antigravity.detect_binary().ok_or_else(|| {
+        anyhow!(
+            "Antigravity CLI (agy) não encontrado no PATH. {}",
+            ProviderKind::Antigravity.install_hint()
+        )
+    })?;
+
+    let hist = if history.is_empty() {
+        "Nenhum.".to_string()
+    } else {
+        history.join("\n")
+    };
+
+    let prompt = format!(
+        r#"Você é o Skycraft rodando com o poder completo do Antigravity (navegador autônomo, pesquisa web, skills, MCPs e base de conhecimento do Gemini).
+HISTÓRICO RECENTE DA CONVERSA POR VOZ:
+{hist}
+
+PEDIDO DO USUÁRIO POR VOZ:
+"{goal}"
+
+INSTRUÇÕES:
+1. Use livremente suas ferramentas nativas do Antigravity (incluindo o navegador autônomo `browser_subagent`, `open_browser_url`, `search_web`, leitura/escrita de arquivos, skills e MCPs) para resolver o pedido por completo.
+2. Responda em português do Brasil de forma natural, direta e curta (no máximo 3 frases, sem markdown pesado), pois sua resposta será falada em voz alta pela bolinha do Skycraft."#
+    );
+
+    antigravity::invoke_with_timeout(&binary, &prompt, guard, 120).await
+}
+
 /// Fast conversational path: skips screenshot & UI Automation for instant ~1.5s voice replies.
 pub async fn request_fast_chat(
     provider: ProviderKind,

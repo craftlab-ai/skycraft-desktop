@@ -1,9 +1,12 @@
 use crate::agent::{self, AgentEvent};
-use crate::providers::{self, ProviderKind};
+use crate::providers::{
+    self, ProviderKind,
+    antigravity::{self, AgyModel},
+};
 use crate::safety::SafetyGuard;
 use crate::voice::{
     mic::{MicListener, MicUtterance},
-    speaker::VoiceSpeaker,
+    speaker::{VoiceProfile, VoiceSpeaker},
     whisper::LocalWhisper,
 };
 use crate::win_hooks;
@@ -20,7 +23,7 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 const ORB_WINDOW_SIZE: [f32; 2] = [190.0, 155.0];
-const MENU_WINDOW_SIZE: [f32; 2] = [360.0, 355.0];
+const MENU_WINDOW_SIZE: [f32; 2] = [395.0, 455.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OrbState {
@@ -39,6 +42,7 @@ pub struct SkycraftOrbApp {
     guard: SafetyGuard,
     provider: ProviderKind,
     provider_status: [(ProviderKind, bool); 4],
+    agy_auth_status: String,
     orb_state: OrbState,
     caption: String,
     last_transcript: String,
@@ -121,10 +125,19 @@ impl SkycraftOrbApp {
             provider.label()
         ));
 
-        // Pre-warm Antigravity (`agy.exe` + gemini-4-hydrogen-low) in background at startup
+        // Pre-warm Antigravity (`agy.exe`) and check real subscription status (`agy usage`)
         if let Some(agy_bin) = ProviderKind::Antigravity.detect_binary() {
+            let agy_bin_warm = agy_bin.clone();
             rt.spawn(async move {
-                providers::antigravity::prewarm_session(&agy_bin).await;
+                providers::antigravity::prewarm_session(&agy_bin_warm).await;
+            });
+
+            let tx_auth = tx.clone();
+            let ctx_auth = egui_ctx.clone();
+            rt.spawn(async move {
+                let status = antigravity::check_auth_status(&agy_bin).await;
+                let _ = tx_auth.send((0, AgentEvent::AuthStatus(status)));
+                ctx_auth.request_repaint();
             });
         }
 
@@ -221,6 +234,7 @@ impl SkycraftOrbApp {
             guard,
             provider,
             provider_status,
+            agy_auth_status: "Verificando assinatura Antigravity...".to_string(),
             orb_state: OrbState::LoadingModel,
             caption: "Carregando voz...".to_string(),
             last_transcript: String::new(),
@@ -418,6 +432,9 @@ impl SkycraftOrbApp {
                     }
                     self.push_log(format!("Você disse: \"{text}\""));
                     self.trigger_voice_goal(text, ctx);
+                }
+                AgentEvent::AuthStatus(status) => {
+                    self.agy_auth_status = status;
                 }
                 AgentEvent::Thinking(msg) => {
                     self.orb_state = OrbState::Thinking;
@@ -737,13 +754,88 @@ impl SkycraftOrbApp {
 
                 ui.add_space(6.0);
 
+                // Antigravity subscription verification + Model selector
+                if self.provider == ProviderKind::Antigravity {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(&self.agy_auth_status)
+                                .size(10.0)
+                                .color(Color32::from_rgb(135, 220, 175)),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .button(RichText::new("Conectar").size(10.0))
+                                .on_hover_text("Abre `agy login` para conectar sua conta Antigravity")
+                                .clicked()
+                                && let Some(bin) = ProviderKind::Antigravity.detect_binary()
+                            {
+                                antigravity::launch_login(&bin);
+                                self.push_log("Login oficial `agy login` aberto no navegador.");
+                            }
+                        });
+                    });
+
+                    ui.horizontal_wrapped(|ui| {
+                        ui.label(
+                            RichText::new("Modelo:")
+                                .size(10.5)
+                                .color(Color32::from_rgb(165, 175, 195)),
+                        );
+                        let active_m = antigravity::current_model();
+                        for m in AgyModel::ALL {
+                            let is_sel = active_m == m;
+                            let btn = egui::Button::new(
+                                RichText::new(m.label()).size(10.5).color(if is_sel {
+                                    Color32::WHITE
+                                } else {
+                                    Color32::from_rgb(175, 190, 215)
+                                }),
+                            )
+                            .fill(if is_sel {
+                                Color32::from_rgb(76, 52, 138)
+                            } else {
+                                Color32::from_rgb(26, 30, 40)
+                            })
+                            .corner_radius(CornerRadius::same(7));
+                            if ui.add(btn).clicked() {
+                                antigravity::set_model(m);
+                                self.push_log(format!("Modelo Antigravity: {}", m.label()));
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                }
+
+                // Natural Portuguese Neural Voice selector
                 ui.horizontal(|ui| {
                     let mut speak_on = self.tts_enabled.load(Ordering::Relaxed);
                     if ui
-                        .checkbox(&mut speak_on, RichText::new("Responder falando (pt-BR)").size(11.5))
+                        .checkbox(&mut speak_on, RichText::new("Voz:").size(11.0))
                         .changed()
                     {
                         self.tts_enabled.store(speak_on, Ordering::Relaxed);
+                    }
+                    let active_v = self.speaker.profile();
+                    for vp in VoiceProfile::ALL {
+                        let is_sel = active_v == vp;
+                        let btn = egui::Button::new(
+                            RichText::new(vp.label()).size(10.0).color(if is_sel {
+                                Color32::WHITE
+                            } else {
+                                Color32::from_rgb(165, 180, 200)
+                            }),
+                        )
+                        .fill(if is_sel {
+                            Color32::from_rgb(30, 95, 130)
+                        } else {
+                            Color32::from_rgb(24, 28, 38)
+                        })
+                        .corner_radius(CornerRadius::same(6));
+                        if ui.add(btn).clicked() {
+                            self.speaker.set_profile(vp);
+                            self.push_log(format!("Voz alterada: {}", vp.label()));
+                            self.speaker.speak(format!("Olá! Agora estou falando com a voz {}.", vp.label()));
+                        }
                     }
                 });
 

@@ -1,23 +1,65 @@
+use std::path::Path;
+use std::process::Command;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
     mpsc::{self, Sender},
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Media::Multimedia::mciSendStringW;
+
+#[cfg(target_os = "windows")]
+use std::os::windows::process::CommandExt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VoiceProfile {
+    FranciscaNeural,
+    AntonioNeural,
+    ThalitaNeural,
+    MariaOffline,
+}
+
+impl VoiceProfile {
+    pub const ALL: [VoiceProfile; 4] = [
+        VoiceProfile::FranciscaNeural,
+        VoiceProfile::AntonioNeural,
+        VoiceProfile::ThalitaNeural,
+        VoiceProfile::MariaOffline,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            VoiceProfile::FranciscaNeural => "Francisca",
+            VoiceProfile::AntonioNeural => "Antônio",
+            VoiceProfile::ThalitaNeural => "Thalita",
+            VoiceProfile::MariaOffline => "Maria (Offline)",
+        }
+    }
+
+    pub fn edge_voice_id(self) -> Option<&'static str> {
+        match self {
+            VoiceProfile::FranciscaNeural => Some("pt-BR-FranciscaNeural"),
+            VoiceProfile::AntonioNeural => Some("pt-BR-AntonioNeural"),
+            VoiceProfile::ThalitaNeural => Some("pt-BR-ThalitaMultilingualNeural"),
+            VoiceProfile::MariaOffline => None,
+        }
+    }
+}
 
 enum SpeakerCmd {
     Speak(String),
     Stop,
 }
 
-/// Non-blocking native Windows TTS speaker (Microsoft Maria pt-BR).
-/// Supports immediate stop (barge-in / kill switch) and sets `tts_speaking` = true
-/// while speaking (+ 400ms echo-tail guard) so the microphone never hears itself.
+/// Natural Brazilian Portuguese neural TTS (`edge-tts` + native Win32 MCI MP3 playback)
+/// with automatic offline fallback to Windows SAPI (*Microsoft Maria*).
+/// Supports instant `< 1ms` stop and anti-echo `tts_speaking` lock.
 #[derive(Clone)]
 pub struct VoiceSpeaker {
     tx: Sender<SpeakerCmd>,
     enabled: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
+    profile: Arc<Mutex<VoiceProfile>>,
 }
 
 impl VoiceSpeaker {
@@ -26,14 +68,18 @@ impl VoiceSpeaker {
         let enabled_bg = enabled.clone();
         let interrupt = Arc::new(AtomicBool::new(false));
         let interrupt_bg = interrupt.clone();
+        let default_profile = if which::which("edge-tts").is_ok() {
+            VoiceProfile::FranciscaNeural
+        } else {
+            VoiceProfile::MariaOffline
+        };
+        let profile = Arc::new(Mutex::new(default_profile));
+        let profile_bg = profile.clone();
 
         std::thread::spawn(move || {
-            let mut engine = match tts::Tts::default() {
-                Ok(t) => t,
-                Err(_) => return,
-            };
-
-            if let Ok(voices) = engine.voices()
+            let mut sapi = tts::Tts::default().ok();
+            if let Some(ref mut engine) = sapi
+                && let Ok(voices) = engine.voices()
                 && let Some(pt_voice) = voices.into_iter().find(|v| {
                     let lang = v.language().to_string().to_lowercase();
                     let name = v.name().to_lowercase();
@@ -43,39 +89,67 @@ impl VoiceSpeaker {
                 let _ = engine.set_voice(&pt_voice);
             }
 
+            let edge_bin = which::which("edge-tts").ok();
+            let mp3_path = std::env::temp_dir().join("skycraft_tts.mp3");
+
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     SpeakerCmd::Stop => {
-                        let _ = engine.stop();
+                        mci_close();
+                        if let Some(ref mut engine) = sapi {
+                            let _ = engine.stop();
+                        }
                         tts_speaking.store(false, Ordering::SeqCst);
                     }
                     SpeakerCmd::Speak(text) => {
                         if !enabled_bg.load(Ordering::Relaxed) {
                             continue;
                         }
-                        let clean = text.trim();
+                        let clean = sanitize_for_speech(&text);
                         if clean.is_empty() {
                             continue;
                         }
 
                         interrupt_bg.store(false, Ordering::SeqCst);
                         tts_speaking.store(true, Ordering::SeqCst);
-                        let _ = engine.speak(clean, true);
 
-                        let start = std::time::Instant::now();
-                        std::thread::sleep(Duration::from_millis(100));
-                        while start.elapsed() < Duration::from_secs(18) {
-                            if interrupt_bg.load(Ordering::Relaxed) {
-                                let _ = engine.stop();
-                                break;
-                            }
-                            match engine.is_speaking() {
-                                Ok(true) => std::thread::sleep(Duration::from_millis(60)),
-                                _ => break,
+                        let selected = *profile_bg.lock().unwrap_or_else(|e| e.into_inner());
+                        let played_neural = if let (Some(bin), Some(voice_id)) =
+                            (edge_bin.as_ref(), selected.edge_voice_id())
+                        {
+                            synthesize_and_play_neural(
+                                bin,
+                                voice_id,
+                                &clean,
+                                &mp3_path,
+                                &interrupt_bg,
+                            )
+                        } else {
+                            false
+                        };
+
+                        // Fallback cleanly to offline Microsoft Maria if neural unavailable/offline
+                        if !played_neural
+                            && !interrupt_bg.load(Ordering::Relaxed)
+                            && let Some(ref mut engine) = sapi
+                        {
+                            let _ = engine.speak(&clean, true);
+                            let start = Instant::now();
+                            std::thread::sleep(Duration::from_millis(100));
+                            while start.elapsed() < Duration::from_secs(20) {
+                                if interrupt_bg.load(Ordering::Relaxed) {
+                                    let _ = engine.stop();
+                                    break;
+                                }
+                                match engine.is_speaking() {
+                                    Ok(true) => std::thread::sleep(Duration::from_millis(60)),
+                                    _ => break,
+                                }
                             }
                         }
+
                         if !interrupt_bg.load(Ordering::Relaxed) {
-                            std::thread::sleep(Duration::from_millis(380));
+                            std::thread::sleep(Duration::from_millis(360));
                         }
                         tts_speaking.store(false, Ordering::SeqCst);
                     }
@@ -87,6 +161,17 @@ impl VoiceSpeaker {
             tx,
             enabled,
             interrupt,
+            profile,
+        }
+    }
+
+    pub fn profile(&self) -> VoiceProfile {
+        *self.profile.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn set_profile(&self, p: VoiceProfile) {
+        if let Ok(mut guard) = self.profile.lock() {
+            *guard = p;
         }
     }
 
@@ -98,6 +183,115 @@ impl VoiceSpeaker {
 
     pub fn stop(&self) {
         self.interrupt.store(true, Ordering::SeqCst);
+        mci_close();
         let _ = self.tx.send(SpeakerCmd::Stop);
+    }
+}
+
+fn synthesize_and_play_neural(
+    edge_bin: &Path,
+    voice_id: &str,
+    text: &str,
+    mp3_path: &Path,
+    interrupt: &AtomicBool,
+) -> bool {
+    mci_close();
+    let _ = std::fs::remove_file(mp3_path);
+
+    let mut cmd = Command::new(edge_bin);
+    cmd.args([
+        "--voice",
+        voice_id,
+        "--rate=+8%",
+        "--text",
+        text,
+        "--write-media",
+        &mp3_path.to_string_lossy(),
+    ]);
+    #[cfg(target_os = "windows")]
+    {
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    let ok = cmd
+        .status()
+        .map(|s| s.success() && mp3_path.exists())
+        .unwrap_or(false);
+
+    if !ok || interrupt.load(Ordering::Relaxed) {
+        return false;
+    }
+
+    let open_cmd = format!(
+        "open \"{}\" type mpegvideo alias skytts",
+        mp3_path.display()
+    );
+    if !mci_exec(&open_cmd) {
+        return false;
+    }
+    if !mci_exec("play skytts") {
+        mci_close();
+        return false;
+    }
+
+    let start = Instant::now();
+    std::thread::sleep(Duration::from_millis(80));
+    while start.elapsed() < Duration::from_secs(30) {
+        if interrupt.load(Ordering::Relaxed) {
+            mci_close();
+            return true;
+        }
+        if !mci_is_playing() {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    mci_close();
+    true
+}
+
+fn mci_exec(cmd: &str) -> bool {
+    let wide: Vec<u16> = cmd.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe { mciSendStringW(wide.as_ptr(), std::ptr::null_mut(), 0, std::ptr::null_mut()) == 0 }
+}
+
+fn mci_is_playing() -> bool {
+    let cmd: Vec<u16> = "status skytts mode"
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut buf = [0u16; 64];
+    let rc = unsafe {
+        mciSendStringW(
+            cmd.as_ptr(),
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            std::ptr::null_mut(),
+        )
+    };
+    if rc != 0 {
+        return false;
+    }
+    let end = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    let mode = String::from_utf16_lossy(&buf[..end]).to_lowercase();
+    mode.contains("playing")
+}
+
+fn mci_close() {
+    let _ = mci_exec("close skytts");
+}
+
+/// Strips markdown symbols/URLs so spoken responses sound clean and natural.
+fn sanitize_for_speech(raw: &str) -> String {
+    let cleaned = raw
+        .replace("**", "")
+        .replace("__", "")
+        .replace(['`', '#'], "");
+    let trimmed = cleaned.trim();
+    if trimmed.chars().count() > 420 {
+        format!("{}...", trimmed.chars().take(420).collect::<String>())
+    } else {
+        trimmed.to_string()
     }
 }

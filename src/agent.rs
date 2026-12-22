@@ -19,6 +19,7 @@ pub enum AgentEvent {
     VoiceReady,
     VoiceTranscribing,
     VoiceTranscript(String),
+    AuthStatus(String),
     Thinking(String),
     Acting(String),
     ConfirmationRequired {
@@ -62,7 +63,33 @@ pub async fn run_goal(
 
     let mut history: Vec<String> = conversation_memory;
 
-    // 1. Fast conversational path: skip screen capture + UI tree if pure chat/question
+    // 1. Antigravity Full Power Mode (autonomous browser, web search, skills, MCPs, knowledge)
+    //    Whenever Antigravity is selected and the user isn't explicitly asking to click/type
+    //    inside a local native Windows app, unleash agy's full native toolset!
+    if provider == ProviderKind::Antigravity && !needs_local_desktop_control(&goal) {
+        emit(AgentEvent::Thinking("Antigravity (Web/Skills)...".into()));
+        match providers::request_antigravity_full(&goal, &history, &guard).await {
+            Ok(answer) => {
+                if guard.is_killed() {
+                    return;
+                }
+                let clean = answer.trim();
+                let final_msg = if clean.is_empty() {
+                    "Pronto, concluí no Antigravity.".to_string()
+                } else {
+                    clean.to_string()
+                };
+                emit(AgentEvent::Finished(final_msg));
+                return;
+            }
+            Err(e) => {
+                emit(AgentEvent::Error(format!("Erro Antigravity: {e}")));
+                return;
+            }
+        }
+    }
+
+    // 2. Fast conversational path for non-Antigravity providers (Claude/Codex/Gemini)
     if is_likely_pure_chat(&goal) {
         emit(AgentEvent::Thinking("Respondendo...".into()));
         if let Ok(decision) = providers::request_fast_chat(provider, &goal, &history, &guard).await
@@ -307,6 +334,45 @@ pub async fn run_goal(
     emit(AgentEvent::Finished(format!(
         "Concluído ({max_steps} passos)."
     )));
+}
+
+/// Returns true ONLY when the user explicitly asks to manipulate local native Windows UI
+/// (clicking on screen, typing into a local app, scrolling a local window, inspecting screen).
+/// Everything else (web browsing, shopping, research, coding, files, skills, chat) uses
+/// Antigravity's full autonomous browser + skills + knowledge engine directly!
+fn needs_local_desktop_control(goal: &str) -> bool {
+    let lower = goal.to_lowercase();
+    let local_desktop_triggers = [
+        "clica",
+        "clique",
+        "clicar",
+        "duplo clique",
+        "digita",
+        "digite",
+        "escreve no",
+        "escreva no",
+        "na tela",
+        "minha tela",
+        "nessa janela",
+        "essa janela",
+        "bloco de notas",
+        "notepad",
+        "excel",
+        "word",
+        "powerpoint",
+        "spotify",
+        "calculadora",
+        "rola a tela",
+        "desce a tela",
+        "sobe a tela",
+        "fecha a janela",
+        "feche a janela",
+        "minimiza",
+        "maximiza",
+        "copia",
+        "cola",
+    ];
+    local_desktop_triggers.iter().any(|t| lower.contains(t))
 }
 
 fn is_likely_pure_chat(goal: &str) -> bool {
