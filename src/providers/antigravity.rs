@@ -211,49 +211,70 @@ pub async fn invoke_with_timeout(
         }
     };
 
-    let mut session_guard = tokio::select! {
-        g = lock.lock() => g,
-        _ = kill_wait => return Err(anyhow!("Interrompido pelo usuário")),
+    // Take existing session out of Mutex so we NEVER hold the lock during `spawn()`
+    let existing = {
+        let mut session_guard = tokio::select! {
+            g = lock.lock() => g,
+            _ = kill_wait => return Err(anyhow!("Interrompido pelo usuário")),
+        };
+        if guard.is_killed() {
+            return Err(anyhow!("Interrompido pelo usuário"));
+        }
+        session_guard.take()
+    };
+
+    let mut session = match existing {
+        Some(s) if s.model == desired_model => s,
+        Some(mut old) => {
+            let _ = old.child.kill().await;
+            PersistentAgy::spawn(binary, desired_model).await?
+        }
+        None => PersistentAgy::spawn(binary, desired_model).await?,
     };
 
     if guard.is_killed() {
+        let _ = session.child.kill().await;
         return Err(anyhow!("Interrompido pelo usuário"));
     }
 
-    // If user switched Antigravity model in the UI, cleanly restart the warm session
-    if let Some(existing) = session_guard.as_ref()
-        && existing.model != desired_model
-        && let Some(mut old) = session_guard.take()
-    {
-        let _ = old.child.kill().await;
-    }
-
-    if session_guard.is_none() {
-        *session_guard = Some(PersistentAgy::spawn(binary, desired_model).await?);
-    }
-
-    if let Some(session) = session_guard.as_mut() {
-        match session.send_turn(prompt, guard, turn_timeout_secs).await {
-            Ok(resp) => return Ok(resp),
-            Err(e) if guard.is_killed() => {
-                if let Some(mut old) = session_guard.take() {
-                    let _ = old.child.kill().await;
-                }
-                return Err(e);
+    match session.send_turn(prompt, guard, turn_timeout_secs).await {
+        Ok(resp) => {
+            let mut session_guard = lock.lock().await;
+            if session_guard.is_none() {
+                *session_guard = Some(session);
+            } else {
+                let _ = session.child.kill().await;
             }
-            Err(_) => {
-                if let Some(mut old) = session_guard.take() {
-                    let _ = old.child.kill().await;
+            Ok(resp)
+        }
+        Err(e) if guard.is_killed() => {
+            let _ = session.child.kill().await;
+            Err(e)
+        }
+        Err(_) => {
+            let _ = session.child.kill().await;
+            if guard.is_killed() {
+                return Err(anyhow!("Interrompido pelo usuário"));
+            }
+            let mut fresh = PersistentAgy::spawn(binary, desired_model).await?;
+            let resp = fresh.send_turn(prompt, guard, turn_timeout_secs).await;
+            match resp {
+                Ok(text) => {
+                    let mut session_guard = lock.lock().await;
+                    if session_guard.is_none() {
+                        *session_guard = Some(fresh);
+                    } else {
+                        let _ = fresh.child.kill().await;
+                    }
+                    Ok(text)
                 }
-                let mut fresh = PersistentAgy::spawn(binary, desired_model).await?;
-                let resp = fresh.send_turn(prompt, guard, turn_timeout_secs).await?;
-                *session_guard = Some(fresh);
-                return Ok(resp);
+                Err(err) => {
+                    let _ = fresh.child.kill().await;
+                    Err(err)
+                }
             }
         }
     }
-
-    Err(anyhow!("Sessão persistente do Antigravity indisponível"))
 }
 
 pub async fn invoke(
@@ -277,16 +298,40 @@ pub async fn check_auth_status(binary: &Path) -> String {
     match timeout(Duration::from_secs(12), cmd.output()).await {
         Ok(Ok(out)) if out.status.success() => {
             let text = String::from_utf8_lossy(&out.stdout);
-            let first = text
-                .lines()
-                .map(str::trim)
-                .find(|l| !l.is_empty())
-                .unwrap_or("Conta Antigravity conectada");
-            format!("Assinatura ativa: {first}")
+            parse_agy_usage_summary(&text)
         }
         Ok(Ok(_)) => "Não autenticado — clique em Conectar Antigravity".to_string(),
         _ => "Não foi possível verificar `agy usage`".to_string(),
     }
+}
+
+fn parse_agy_usage_summary(stdout: &str) -> String {
+    let lines: Vec<&str> = stdout
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            !l.is_empty()
+                && !l.chars().all(|c| matches!(c, '-' | '=' | '─' | '━' | '|'))
+        })
+        .collect();
+
+    let preferred = lines
+        .iter()
+        .find(|l| {
+            let low = l.to_lowercase();
+            low.contains('@')
+                || low.contains('%')
+                || low.contains("plan")
+                || low.contains("plano")
+                || low.contains("quota")
+                || low.contains("credit")
+                || low.contains("remaining")
+        })
+        .or_else(|| lines.first())
+        .copied()
+        .unwrap_or("Conta Antigravity conectada");
+
+    format!("Assinatura ativa: {preferred}")
 }
 
 /// Opens the official `agy login` OAuth flow so the user can reconnect their Antigravity account.
@@ -335,5 +380,18 @@ pub async fn shutdown_session() {
         && let Some(mut session) = guard.take()
     {
         let _ = session.child.kill().await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_agy_usage_skips_dividers_and_picks_meaningful_line() {
+        let sample = "\n==================\nAntigravity Usage\n------------------\nAccount: marlon@example.com | Quota: 92% remaining\n";
+        let summary = parse_agy_usage_summary(sample);
+        assert!(summary.contains("marlon@example.com"));
+        assert!(!summary.contains("==="));
     }
 }

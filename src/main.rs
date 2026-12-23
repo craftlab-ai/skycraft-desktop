@@ -17,8 +17,47 @@ use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use safety::SafetyGuard;
 use std::sync::Arc;
 use ui::SkycraftOrbApp;
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+
+struct SingleInstanceGuard(HANDLE);
+
+impl SingleInstanceGuard {
+    fn acquire() -> Option<Self> {
+        let name: Vec<u16> = "Local\\SkycraftDesktopSingleInstance\0"
+            .encode_utf16()
+            .collect();
+        let handle = unsafe { CreateMutexW(std::ptr::null(), 0, name.as_ptr()) };
+        if handle.is_null() {
+            return None;
+        }
+        let err = unsafe { GetLastError() };
+        if err == ERROR_ALREADY_EXISTS {
+            unsafe {
+                CloseHandle(handle);
+            }
+            return None;
+        }
+        Some(Self(handle))
+    }
+}
+
+impl Drop for SingleInstanceGuard {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
 
 fn main() -> eframe::Result<()> {
+    // Prevent duplicate instances from colliding on mic, MCI `skytts`, temp files & hotkeys
+    let Some(_instance_guard) = SingleInstanceGuard::acquire() else {
+        return Ok(());
+    };
+
     let rt = Arc::new(
         tokio::runtime::Builder::new_multi_thread()
             .enable_all()

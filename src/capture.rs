@@ -69,6 +69,26 @@ pub fn capture_primary_screen(password_rects: &[(i32, i32, i32, i32)]) -> Result
     })
 }
 
+/// Captures ONLY the in-memory 256x160 luminance grid for post-action visual verification.
+/// Never writes to disk so masked screenshots in `%TEMP%\skycraft_frame.jpg` are never overwritten.
+pub fn capture_luma_grid_only() -> Result<Vec<u8>> {
+    let monitors = Monitor::all().context("Falha ao listar monitores")?;
+    let monitor = monitors
+        .into_iter()
+        .find(|m| m.is_primary().unwrap_or(false))
+        .or_else(|| Monitor::all().ok().and_then(|mut v| v.pop()))
+        .ok_or_else(|| anyhow!("Nenhum monitor encontrado"))?;
+
+    let rgba = monitor
+        .capture_image()
+        .context("Falha ao capturar imagem da tela")?;
+    let dyn_img = image::DynamicImage::ImageRgba8(rgba);
+    Ok(dyn_img
+        .resize_exact(GRID_W, GRID_H, FilterType::Nearest)
+        .to_luma8()
+        .into_raw())
+}
+
 /// Paints solid black (+6px safety padding) over every detected password field rectangle.
 pub fn mask_password_rects(
     rgb: &mut image::RgbImage,

@@ -58,6 +58,7 @@ enum SpeakerCmd {
 pub struct VoiceSpeaker {
     tx: Sender<SpeakerCmd>,
     enabled: Arc<AtomicBool>,
+    tts_speaking: Arc<AtomicBool>,
     interrupt: Arc<AtomicBool>,
     profile: Arc<Mutex<VoiceProfile>>,
 }
@@ -66,6 +67,7 @@ impl VoiceSpeaker {
     pub fn new(enabled: Arc<AtomicBool>, tts_speaking: Arc<AtomicBool>) -> Self {
         let (tx, rx) = mpsc::channel::<SpeakerCmd>();
         let enabled_bg = enabled.clone();
+        let tts_speaking_bg = tts_speaking.clone();
         let interrupt = Arc::new(AtomicBool::new(false));
         let interrupt_bg = interrupt.clone();
         let default_profile = if which::which("edge-tts").is_ok() {
@@ -99,19 +101,21 @@ impl VoiceSpeaker {
                         if let Some(ref mut engine) = sapi {
                             let _ = engine.stop();
                         }
-                        tts_speaking.store(false, Ordering::SeqCst);
+                        tts_speaking_bg.store(false, Ordering::SeqCst);
                     }
                     SpeakerCmd::Speak(text) => {
                         if !enabled_bg.load(Ordering::Relaxed) {
+                            tts_speaking_bg.store(false, Ordering::SeqCst);
                             continue;
                         }
                         let clean = sanitize_for_speech(&text);
                         if clean.is_empty() {
+                            tts_speaking_bg.store(false, Ordering::SeqCst);
                             continue;
                         }
 
                         interrupt_bg.store(false, Ordering::SeqCst);
-                        tts_speaking.store(true, Ordering::SeqCst);
+                        tts_speaking_bg.store(true, Ordering::SeqCst);
 
                         let selected = *profile_bg.lock().unwrap_or_else(|e| e.into_inner());
                         let played_neural = if let (Some(bin), Some(voice_id)) =
@@ -151,7 +155,7 @@ impl VoiceSpeaker {
                         if !interrupt_bg.load(Ordering::Relaxed) {
                             std::thread::sleep(Duration::from_millis(360));
                         }
-                        tts_speaking.store(false, Ordering::SeqCst);
+                        tts_speaking_bg.store(false, Ordering::SeqCst);
                     }
                 }
             }
@@ -160,6 +164,7 @@ impl VoiceSpeaker {
         Self {
             tx,
             enabled,
+            tts_speaking,
             interrupt,
             profile,
         }
@@ -177,7 +182,12 @@ impl VoiceSpeaker {
 
     pub fn speak(&self, text: impl Into<String>) {
         if self.enabled.load(Ordering::Relaxed) {
-            let _ = self.tx.send(SpeakerCmd::Speak(text.into()));
+            let raw = text.into();
+            if !sanitize_for_speech(&raw).is_empty() {
+                // Lock mic synchronously BEFORE enqueueing so set_listening_state() never races
+                self.tts_speaking.store(true, Ordering::SeqCst);
+                let _ = self.tx.send(SpeakerCmd::Speak(raw));
+            }
         }
     }
 

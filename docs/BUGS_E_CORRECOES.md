@@ -4,6 +4,19 @@ Histórico técnico de todos os erros encontrados durante o desenvolvimento e au
 
 ---
 
+## v0.2.2 (em progresso) — Auditoria ao Vivo, Instância Única e Privacidade Pós-Ação (6 Bugs Corrigidos)
+
+| ID | Severidade | Bug / Sintoma | Causa Raiz | Arquivos | Correção Aplicada |
+| :--- | :--- | :--- | :--- | :--- | :--- |
+| **BUG-036** | **Baixo** | Status `agy usage` podia exibir cabeçalho/divisor de tabela | `check_auth_status` pegava cegamente a primeira linha não vazia. | `src/providers/antigravity.rs` | Criado `parse_agy_usage_summary` filtrando divisores e priorizando linhas de conta/cota/plano (+ teste unitário). |
+| **BUG-035** | **Médio** | Palavras como *"chocolate"* ou *"password"* desligavam o Modo Antigravity | `needs_local_desktop_control` usava `.contains("cola")` / `.contains("word")`. | `src/agent.rs` | Matching por fronteira de palavra para gatilhos curtos + frases exatas (+ teste unitário). |
+| **BUG-034** | **Médio** | Janela de corrida de eco ao reativar microfone antes do TTS iniciar | `VoiceSpeaker::speak` só enfileirava o comando; `tts_speaking` era ativado depois na thread de áudio. | `src/voice/speaker.rs` | `tts_speaking.store(true)` síncrono dentro de `speak()` antes de enviar ao canal. |
+| **BUG-033** | **Alto** | `AGY_SESSION` Mutex travava durante `spawn()` e retry do `agy.exe` | `invoke_with_timeout` mantinha `session_guard` preso ao reiniciar `agy.exe`, impedindo `shutdown_session` (500 ms). | `src/providers/antigravity.rs` | Sessão retirada do `Mutex` antes de `spawn()`/`send_turn()` e checagem de `guard.is_killed()` antes do retry. |
+| **BUG-032** | **Alto** | Pós-verificação sobrescrevia `skycraft_frame.jpg` SEM tarja preta de senha | `agent.rs` chamava `capture_primary_screen(&[])` após ações. | `src/capture.rs`, `src/agent.rs` | Criado `capture_luma_grid_only()` 100% em memória (nunca grava JPEG sem máscara no disco). |
+| **BUG-031** | **Crítico** | Duas instâncias simultâneas de `skycraft.exe` disputavam microfone, MCI `skytts` e hotkeys | Falta de trava de instância única no `main.rs`. | `Cargo.toml`, `src/main.rs` | `SingleInstanceGuard` com Win32 Named Mutex (`Local\SkycraftDesktopSingleInstance`) fechando duplicatas na hora. |
+
+---
+
 ## v0.2.1 — Auditoria do Motor de Voz Neural e Seletor Antigravity (6 Bugs Corrigidos)
 
 | ID | Severidade | Bug / Sintoma | Causa Raiz | Arquivos | Correção Aplicada |

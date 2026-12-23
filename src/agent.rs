@@ -289,17 +289,17 @@ pub async fn run_goal(
             return;
         }
 
-        // Dense 256x160 post-action visual verification + false-done rejection + stuck-loop guard
+        // Dense 256x160 post-action visual verification (in-memory only, never overwrites masked JPEG)
         if did_mutate {
             tokio::time::sleep(Duration::from_millis(280)).await;
-            let after_frame = tokio::task::spawn_blocking(|| capture::capture_primary_screen(&[]))
+            let after_luma = tokio::task::spawn_blocking(capture::capture_luma_grid_only)
                 .await
                 .ok()
                 .and_then(|r| r.ok());
 
-            let visual_changed = after_frame
+            let visual_changed = after_luma
                 .as_ref()
-                .map(|af| capture::frame_changed(&frame.luma_grid, &af.luma_grid))
+                .map(|grid| capture::frame_changed(&frame.luma_grid, grid))
                 .unwrap_or(true);
 
             if !visual_changed {
@@ -342,13 +342,8 @@ pub async fn run_goal(
 /// Antigravity's full autonomous browser + skills + knowledge engine directly!
 fn needs_local_desktop_control(goal: &str) -> bool {
     let lower = goal.to_lowercase();
-    let local_desktop_triggers = [
-        "clica",
-        "clique",
-        "clicar",
+    let phrase_triggers = [
         "duplo clique",
-        "digita",
-        "digite",
         "escreve no",
         "escreva no",
         "na tela",
@@ -356,23 +351,36 @@ fn needs_local_desktop_control(goal: &str) -> bool {
         "nessa janela",
         "essa janela",
         "bloco de notas",
+        "rola a tela",
+        "desce a tela",
+        "sobe a tela",
+        "fecha a janela",
+        "feche a janela",
+    ];
+    if phrase_triggers.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+
+    let word_triggers = [
+        "clica",
+        "clique",
+        "clicar",
+        "digita",
+        "digite",
         "notepad",
         "excel",
         "word",
         "powerpoint",
         "spotify",
         "calculadora",
-        "rola a tela",
-        "desce a tela",
-        "sobe a tela",
-        "fecha a janela",
-        "feche a janela",
         "minimiza",
         "maximiza",
         "copia",
         "cola",
     ];
-    local_desktop_triggers.iter().any(|t| lower.contains(t))
+    lower
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| word_triggers.contains(&w))
 }
 
 fn is_likely_pure_chat(goal: &str) -> bool {
@@ -427,4 +435,19 @@ fn is_likely_pure_chat(goal: &str) -> bool {
         "cola",
     ];
     !action_verbs.iter().any(|v| lower.contains(v))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn needs_local_desktop_control_avoids_substring_false_positives() {
+        assert!(!needs_local_desktop_control("pesquisa receita de bolo de chocolate"));
+        assert!(!needs_local_desktop_control("como trocar minha password no site"));
+        assert!(!needs_local_desktop_control("busca passagens para o Rio"));
+        assert!(needs_local_desktop_control("abre o excel e soma a coluna"));
+        assert!(needs_local_desktop_control("clica no botão enviar na tela"));
+        assert!(needs_local_desktop_control("cola o texto aqui"));
+    }
 }

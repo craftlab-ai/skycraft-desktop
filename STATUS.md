@@ -10,6 +10,7 @@
 - `v0.2.0` — Modo Antigravity Completo (navegador autônomo + skills + MCPs + seletor de modelos + `agy usage`/`agy login`) e vozes neurais naturais pt-BR (*Francisca*, *Antônio*, *Thalita*).
 - `v0.2.1` — 6 bugfixes no motor de voz neural e seletor Antigravity (`BUG-025` a `BUG-030`) + aplicação do **Marlon Harness Forge (Nível 2 — Blindar)**.
 - **Harness Engineering Completo** — 14 testes unitários anti-regressão (`cargo test` integrado ao `scripts/verify.ps1`), hooks mecânicos (`.agents/hooks.json` + `scripts/hook_guard.ps1` + `.githooks/pre-commit`), regras modulares (`.agents/rules/win32-audio.md`, `.agents/rules/privacy-safety.md`) e CI Windows no GitHub Actions (`.github/workflows/ci.yml`).
+- **Auditoria ao Vivo (`BUG-031` a `BUG-036`)** — trava de instância única Win32 (`CreateMutexW`), pós-verificação `capture_luma_grid_only()` sem gravar frame sem máscara, liberação do `Mutex` durante `spawn()` do `agy.exe`, trava síncrona `tts_speaking`, roteamento sem falso-positivo (*chocolate*/*password*) e parser de `agy usage` (16 testes unitários passando).
 
 ## Próximos Passos
 - [ ] Testar fluxo completo por voz na `v0.2.1` (navegação web via Antigravity + apps locais Windows).
