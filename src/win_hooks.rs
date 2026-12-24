@@ -26,7 +26,8 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    GetWindowDisplayAffinity, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible,
     KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetWindowDisplayAffinity, SetWindowsHookExW,
     UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
@@ -407,24 +408,35 @@ fn to_abs_virtual_coords(x: i32, y: i32) -> (i32, i32) {
     }
 }
 
-/// Marks all top-level windows belonging to the current Skycraft process with
+/// Marks all visible top-level windows belonging to the current Skycraft process with
 /// `WDA_EXCLUDEFROMCAPTURE` so the floating orb never obscures buttons in AI screenshots.
-/// Returns `true` if at least one Skycraft window was found and updated.
+/// Returns `true` ONLY when the real orb window (title `"Skycraft"`) is visible and its
+/// affinity was verified via `GetWindowDisplayAffinity` — helper windows (e.g. winit's hidden
+/// `Winit Thread Event Target`) never count, so callers keep retrying until the orb is covered.
 pub fn exclude_own_windows_from_capture() -> bool {
     struct Ctx {
         pid: u32,
-        applied: bool,
+        orb_excluded: bool,
     }
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
             let ctx = &mut *(lparam as *mut Ctx);
             let mut win_pid: u32 = 0;
             GetWindowThreadProcessId(hwnd, &mut win_pid);
-            if win_pid == ctx.pid
-                && IsWindowVisible(hwnd) != 0
-                && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
-            {
-                ctx.applied = true;
+            if win_pid != ctx.pid || IsWindowVisible(hwnd) == 0 {
+                return 1;
+            }
+            let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
+            let mut buf = [0u16; 64];
+            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+            let title = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
+            if title.trim().eq_ignore_ascii_case("skycraft") {
+                let mut affinity: u32 = 0;
+                if GetWindowDisplayAffinity(hwnd, &mut affinity) != 0
+                    && affinity == WDA_EXCLUDEFROMCAPTURE
+                {
+                    ctx.orb_excluded = true;
+                }
             }
         }
         1
@@ -432,12 +444,12 @@ pub fn exclude_own_windows_from_capture() -> bool {
 
     let mut ctx = Ctx {
         pid: std::process::id(),
-        applied: false,
+        orb_excluded: false,
     };
     unsafe {
         EnumWindows(Some(enum_proc), (&mut ctx as *mut Ctx) as LPARAM);
     }
-    ctx.applied
+    ctx.orb_excluded
 }
 
 /// Writes UTF-16 text into the Windows clipboard and returns the previous Unicode clipboard

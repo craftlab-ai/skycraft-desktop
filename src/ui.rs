@@ -92,6 +92,7 @@ pub struct SkycraftOrbApp {
     confirm_shown_at: Option<Instant>,
     pending_confirm: Option<(String, oneshot::Sender<bool>)>,
     capture_excluded: bool,
+    capture_exclude_last_try: Option<Instant>,
 }
 
 impl SkycraftOrbApp {
@@ -346,6 +347,7 @@ impl SkycraftOrbApp {
             confirm_shown_at: None,
             pending_confirm: None,
             capture_excluded: false,
+            capture_exclude_last_try: None,
         }
     }
 
@@ -1304,8 +1306,17 @@ impl eframe::App for SkycraftOrbApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        if !self.capture_excluded {
+        // Retry (throttled to 4x/s) until the REAL orb window is verified excluded from capture
+        if !self.capture_excluded
+            && self
+                .capture_exclude_last_try
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(250))
+        {
+            self.capture_exclude_last_try = Some(Instant::now());
             self.capture_excluded = crate::win_hooks::exclude_own_windows_from_capture();
+            if self.capture_excluded {
+                self.push_log("Bolinha excluída das capturas de tela (WDA_EXCLUDEFROMCAPTURE).");
+            }
         }
         self.poll_events(ctx);
         // Smooth 60 FPS orb animation
