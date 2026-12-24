@@ -189,11 +189,8 @@ pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
         }
     }
 
-    // 3. Instant OS hotkeys
-    if lower.contains("minimiza tudo")
-        || lower.contains("área de trabalho")
-        || lower.contains("area de trabalho")
-    {
+    // 3. Instant OS hotkeys (match on `norm` so Whisper trailing punctuation like "Copia." works!)
+    if is_show_desktop_command(&norm) {
         return Some(run_instant_hotkey(
             &["win", "d"],
             1,
@@ -201,13 +198,13 @@ pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
             "Mostrando a área de trabalho.",
         ));
     }
-    if lower == "copia" || lower == "copiar" || lower == "copia isso" {
+    if norm == "copia" || norm == "copiar" || norm == "copia isso" {
         return Some(run_instant_hotkey(&["ctrl", "c"], 1, guard, "Copiado."));
     }
-    if lower == "cola" || lower == "colar" || lower == "cola isso" {
+    if norm == "cola" || norm == "colar" || norm == "cola isso" {
         return Some(run_instant_hotkey(&["ctrl", "v"], 1, guard, "Colado."));
     }
-    if lower == "desfaz" || lower == "desfazer" {
+    if norm == "desfaz" || norm == "desfazer" {
         return Some(run_instant_hotkey(&["ctrl", "z"], 1, guard, "Desfeito."));
     }
 
@@ -255,12 +252,10 @@ pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
     }
 
     // 4. Instant media / volume keys
-    if lower.contains("pausa a música")
-        || lower.contains("pausa a musica")
-        || lower.contains("toca a música")
-        || lower.contains("toca a musica")
-        || lower == "pausa"
-        || lower == "play"
+    if norm.contains("pausa a musica")
+        || norm.contains("toca a musica")
+        || norm == "pausa"
+        || norm == "play"
     {
         return Some(run_instant_hotkey(
             &["media_play_pause"],
@@ -314,10 +309,10 @@ pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
             "Volume diminuído.",
         ));
     }
-    if has_word(&lower, "muta")
-        || has_word(&lower, "mutar")
-        || lower.contains("silencia o pc")
-        || lower == "mudo"
+    if has_word(&norm, "muta")
+        || has_word(&norm, "mutar")
+        || norm.contains("silencia o pc")
+        || norm == "mudo"
     {
         return Some(run_instant_hotkey(
             &["volume_mute"],
@@ -389,18 +384,36 @@ fn is_refresh_apps_command(norm: &str) -> bool {
     triggers.iter().any(|t| norm.contains(t))
 }
 
+fn is_show_desktop_command(norm: &str) -> bool {
+    norm.contains("minimiza tudo")
+        || norm == "area de trabalho"
+        || norm.contains("mostra a area de trabalho")
+        || norm.contains("mostrar a area de trabalho")
+        || norm.contains("mostra area de trabalho")
+        || norm.contains("mostrar area de trabalho")
+        || norm.contains("vai pra area de trabalho")
+        || norm.contains("vai para a area de trabalho")
+        || norm.contains("ir para a area de trabalho")
+        || norm.contains("volta pra area de trabalho")
+        || norm.contains("voltar para a area de trabalho")
+}
+
+fn has_word_prefix(norm: &str, prefix: &str) -> bool {
+    norm.split_whitespace().any(|w| w.starts_with(prefix))
+}
+
 fn has_multistep_followup(norm: &str) -> bool {
     norm.contains(" e ")
-        || norm.contains("escrev")
-        || norm.contains("digit")
-        || norm.contains("pesquis")
-        || norm.contains("busc")
-        || norm.contains("mand")
-        || norm.contains("envi")
-        || norm.contains("coloc")
-        || norm.contains("toc")
-        || norm.contains("cria")
-        || norm.contains("soma")
+        || has_word_prefix(norm, "escrev")
+        || has_word_prefix(norm, "digit")
+        || has_word_prefix(norm, "pesquis")
+        || has_word_prefix(norm, "busc")
+        || has_word_prefix(norm, "mand")
+        || has_word_prefix(norm, "envi")
+        || has_word_prefix(norm, "coloc")
+        || has_word_prefix(norm, "toc")
+        || has_word_prefix(norm, "cria")
+        || has_word_prefix(norm, "soma")
 }
 
 /// Parses `"chama o <app> de <apelido>"` / `"apelida o <app> de <apelido>"`.
@@ -984,5 +997,38 @@ mod tests {
             parse_open_intent("entra no linkedin"),
             Some(("linkedin".into(), false))
         );
+    }
+
+    #[test]
+    fn desktop_and_multistep_matchers_avoid_false_positives_and_handle_whisper_punctuation() {
+        // "salva na área de trabalho" / "cria pasta na área de trabalho" must NOT fire Win+D
+        assert!(!is_show_desktop_command(&app_index::normalize_pt(
+            "salva o arquivo na área de trabalho"
+        )));
+        assert!(!is_show_desktop_command(&app_index::normalize_pt(
+            "cria uma pasta na área de trabalho"
+        )));
+        assert!(is_show_desktop_command(&app_index::normalize_pt(
+            "Mostra a área de trabalho."
+        )));
+        assert!(is_show_desktop_command(&app_index::normalize_pt(
+            "Minimiza tudo!"
+        )));
+
+        // Substring words like "AutoCAD" ("toc") or "comandos" ("mand") must NOT falsely block single-step open
+        assert!(!has_multistep_followup(&app_index::normalize_pt(
+            "Abre o AutoCAD."
+        )));
+        assert!(!has_multistep_followup(&app_index::normalize_pt(
+            "Abre a pasta de comandos."
+        )));
+        assert!(has_multistep_followup(&app_index::normalize_pt(
+            "Abre o Spotify e toca rock"
+        )));
+
+        // Whisper punctuation normalization for short commands
+        assert_eq!(app_index::normalize_pt("Copia."), "copia");
+        assert_eq!(app_index::normalize_pt("Pausa!"), "pausa");
+        assert_eq!(app_index::normalize_pt("Mudo."), "mudo");
     }
 }
