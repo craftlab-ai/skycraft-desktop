@@ -1,3 +1,5 @@
+use crate::app_index::{self, LaunchOutcome};
+use crate::cursor_overlay::{self, ClickVisual};
 use crate::safety::SafetyGuard;
 use crate::ui_tree;
 use crate::win_hooks;
@@ -21,6 +23,10 @@ pub enum DesktopAction {
     TypeText { text: String, press_enter: Option<bool> },
     Hotkey { keys: Vec<String> },
     Scroll { delta: i32 },
+    /// OS-level fast app launcher/focuser backed by the local Windows app index.
+    LaunchApp { query: String },
+    /// OS-level window switcher via Win32 `EnumWindows` + `SetForegroundWindow`.
+    FocusWindow { target: String },
     Wait { ms: u64 },
     Reply { message: String },
     Done { message: String },
@@ -38,6 +44,8 @@ impl DesktopAction {
                 | DesktopAction::TypeText { .. }
                 | DesktopAction::Hotkey { .. }
                 | DesktopAction::Scroll { .. }
+                | DesktopAction::LaunchApp { .. }
+                | DesktopAction::FocusWindow { .. }
         )
     }
 }
@@ -75,6 +83,41 @@ impl AgentDecision {
     }
 }
 
+struct ActingGuard<'a>(Option<&'a AtomicBool>);
+
+impl<'a> ActingGuard<'a> {
+    fn enter(flag: Option<&'a AtomicBool>) -> Self {
+        if let Some(f) = flag {
+            f.store(true, Ordering::SeqCst);
+        }
+        Self(flag)
+    }
+}
+
+impl Drop for ActingGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(f) = self.0 {
+            f.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
+struct TypingBadgeGuard;
+
+impl Drop for TypingBadgeGuard {
+    fn drop(&mut self) {
+        cursor_overlay::clear_typing();
+    }
+}
+
+fn new_tagged_enigo() -> Result<Enigo> {
+    let settings = Settings {
+        windows_dw_extra_info: Some(win_hooks::EVENT_TAG),
+        ..Default::default()
+    };
+    Enigo::new(&settings).map_err(|e| anyhow!("Falha ao iniciar Enigo: {e:?}"))
+}
+
 fn validate_bounds(x: i32, y: i32, bounds: Option<(u32, u32)>) -> Result<()> {
     if bounds.is_some() {
         let (min_x, min_y, max_x, max_y) = win_hooks::virtual_screen_bounds();
@@ -89,9 +132,10 @@ fn validate_bounds(x: i32, y: i32, bounds: Option<(u32, u32)>) -> Result<()> {
 
 /// Executes a single desktop action with:
 /// - Strict coordinate bounds rejection (no silent edge clamping)
-/// - `EVENT_TAG` Win32 `SendInput` for mouse actions (human mouse move instantly interrupts!)
-/// - `GetAsyncKeyState` modifier guard before typing
-/// - Mouse-free UI Automation (`UiClick` / `UiType`)
+/// - RAII `ActingGuard` so `agent_acting` NEVER leaks `true` on error/early-return/panic
+/// - Smooth ease-out real mouse glide + click ripple + `"Skycraft"` badge (`EVENT_TAG`)
+/// - Custom virtual Skycraft arrow + typing bubble for mouse-free UI Automation (`UiClick`/`UiType`)
+/// - `EVENT_TAG`-stamped `Enigo` so Kill Switch remains 100% active during typing/hotkeys/scroll
 pub fn execute_action(
     action: &DesktopAction,
     guard: &SafetyGuard,
@@ -99,48 +143,75 @@ pub fn execute_action(
     agent_acting: Option<&AtomicBool>,
 ) -> Result<String> {
     if guard.is_killed() {
+        cursor_overlay::hide();
         return Err(anyhow!("Execução interrompida pelo Kill Switch"));
     }
 
-    if let Some(flag) = agent_acting {
-        flag.store(true, Ordering::SeqCst);
-    }
+    let _acting_guard = ActingGuard::enter(agent_acting);
 
-    let result = match action {
+    match action {
         DesktopAction::Click { x, y } => {
             validate_bounds(*x, *y, bounds)?;
-            win_hooks::send_tagged_click(*x, *y, false, false);
+            win_hooks::send_tagged_smooth_move(*x, *y, guard)?;
+            if guard.is_killed() {
+                cursor_overlay::hide();
+                return Err(anyhow!("Execução interrompida pelo Kill Switch"));
+            }
+            cursor_overlay::trigger_real_click(*x, *y, ClickVisual::Left);
+            win_hooks::send_tagged_click(*x, *y, false, false)?;
             Ok(format!("Clique em ({x}, {y})"))
         }
         DesktopAction::DoubleClick { x, y } => {
             validate_bounds(*x, *y, bounds)?;
-            win_hooks::send_tagged_click(*x, *y, false, true);
+            win_hooks::send_tagged_smooth_move(*x, *y, guard)?;
+            if guard.is_killed() {
+                cursor_overlay::hide();
+                return Err(anyhow!("Execução interrompida pelo Kill Switch"));
+            }
+            cursor_overlay::trigger_real_click(*x, *y, ClickVisual::Double);
+            win_hooks::send_tagged_click(*x, *y, false, true)?;
             Ok(format!("Duplo clique em ({x}, {y})"))
         }
         DesktopAction::RightClick { x, y } => {
             validate_bounds(*x, *y, bounds)?;
-            win_hooks::send_tagged_click(*x, *y, true, false);
+            win_hooks::send_tagged_smooth_move(*x, *y, guard)?;
+            if guard.is_killed() {
+                cursor_overlay::hide();
+                return Err(anyhow!("Execução interrompida pelo Kill Switch"));
+            }
+            cursor_overlay::trigger_real_click(*x, *y, ClickVisual::Right);
+            win_hooks::send_tagged_click(*x, *y, true, false)?;
             Ok(format!("Clique direito em ({x}, {y})"))
         }
         DesktopAction::Move { x, y } => {
             validate_bounds(*x, *y, bounds)?;
-            win_hooks::send_tagged_move(*x, *y);
+            win_hooks::send_tagged_smooth_move(*x, *y, guard)?;
             Ok(format!("Mouse movido para ({x}, {y})"))
         }
-        DesktopAction::UiClick { name } => ui_tree::uia_invoke_by_name(name),
-        DesktopAction::UiType { name, text } => ui_tree::uia_set_value_by_name(name, text),
+        DesktopAction::UiClick { name } => ui_tree::uia_invoke_by_name(name, |cx, cy| {
+            cursor_overlay::glide_virtual_arrow(cx, cy, guard, Some(ClickVisual::Left), false)
+        }),
+        DesktopAction::UiType { name, text } => {
+            let _typing_guard = TypingBadgeGuard;
+            let summary = ui_tree::uia_set_value_by_name(name, text, |cx, cy| {
+                cursor_overlay::glide_virtual_arrow(cx, cy, guard, None, true)
+            })?;
+            // Keep typing indicator briefly visible so the user sees where Skycraft wrote
+            std::thread::sleep(Duration::from_millis(220));
+            Ok(summary)
+        }
         DesktopAction::TypeText { text, press_enter } => {
             if win_hooks::human_holding_modifier() {
                 return Err(anyhow!(
                     "Usuário segurando tecla modificadora (Ctrl/Alt/Shift/Win) — digitação abortada"
                 ));
             }
-            // Temporarily lower acting hook during Enigo keyboard SendInput (untagged)
-            if let Some(flag) = agent_acting {
-                flag.store(false, Ordering::SeqCst);
+            if let Some((cx, cy)) = win_hooks::get_cursor_pos() {
+                cursor_overlay::show_typing_at(cx, cy, false);
             }
-            let mut enigo = Enigo::new(&Settings::default())
-                .map_err(|e| anyhow!("Falha ao iniciar Enigo: {e:?}"))?;
+            let _typing_guard = TypingBadgeGuard;
+
+            let mut enigo = new_tagged_enigo()?;
             enigo.text(text)?;
             if press_enter.unwrap_or(false) {
                 std::thread::sleep(Duration::from_millis(40));
@@ -159,15 +230,8 @@ pub fn execute_action(
                     "Usuário segurando tecla modificadora — atalho abortado"
                 ));
             }
-            if let Some(flag) = agent_acting {
-                flag.store(false, Ordering::SeqCst);
-            }
-            let mut enigo = Enigo::new(&Settings::default())
-                .map_err(|e| anyhow!("Falha ao iniciar Enigo: {e:?}"))?;
-            let parsed: Vec<Key> = keys.iter().filter_map(|k| parse_key(k)).collect();
-            if parsed.is_empty() {
-                return Err(anyhow!("Nenhuma tecla válida em Hotkey: {keys:?}"));
-            }
+            let parsed = parse_hotkey_list(keys)?;
+            let mut enigo = new_tagged_enigo()?;
             for k in &parsed {
                 enigo.key(*k, Direction::Press)?;
             }
@@ -178,28 +242,53 @@ pub fn execute_action(
             Ok(format!("Atalho: {}", keys.join("+")))
         }
         DesktopAction::Scroll { delta } => {
-            if let Some(flag) = agent_acting {
-                flag.store(false, Ordering::SeqCst);
-            }
-            let mut enigo = Enigo::new(&Settings::default())
-                .map_err(|e| anyhow!("Falha ao iniciar Enigo: {e:?}"))?;
+            let mut enigo = new_tagged_enigo()?;
             enigo.scroll(*delta, Axis::Vertical)?;
             Ok(format!("Scroll vertical: {delta}"))
         }
+        DesktopAction::LaunchApp { query } => match app_index::launch_or_focus_app(query, guard, false)? {
+            LaunchOutcome::Focused {
+                display_name,
+                window_title,
+            } => Ok(format!("Focado app \"{display_name}\" ({window_title})")),
+            LaunchOutcome::Launched { display_name } => {
+                Ok(format!("Iniciado app \"{display_name}\""))
+            }
+        },
+        DesktopAction::FocusWindow { target } => {
+            let title = app_index::focus_window_by_query(target, guard)?;
+            Ok(format!("Focada janela: \"{title}\""))
+        }
         DesktopAction::Wait { ms } => {
             let clamped = (*ms).min(5000);
-            std::thread::sleep(Duration::from_millis(clamped));
+            let mut remaining = clamped;
+            while remaining > 0 {
+                if guard.is_killed() {
+                    cursor_overlay::hide();
+                    return Err(anyhow!("Execução interrompida pelo Kill Switch"));
+                }
+                let slice = remaining.min(50);
+                std::thread::sleep(Duration::from_millis(slice));
+                remaining -= slice;
+            }
             Ok(format!("Aguardou {clamped}ms"))
         }
         DesktopAction::Reply { message } => Ok(format!("Resposta: {message}")),
         DesktopAction::Done { message } => Ok(format!("Concluído: {message}")),
-    };
-
-    if let Some(flag) = agent_acting {
-        flag.store(false, Ordering::SeqCst);
     }
+}
 
-    result
+fn parse_hotkey_list(keys: &[String]) -> Result<Vec<Key>> {
+    if keys.is_empty() {
+        return Err(anyhow!("Lista de teclas vazia em Hotkey"));
+    }
+    let mut parsed = Vec::with_capacity(keys.len());
+    for raw in keys {
+        let key = parse_key(raw)
+            .ok_or_else(|| anyhow!("Tecla desconhecida em Hotkey: \"{raw}\" (lista: {keys:?})"))?;
+        parsed.push(key);
+    }
+    Ok(parsed)
 }
 
 fn parse_key(raw: &str) -> Option<Key> {
@@ -250,5 +339,38 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("{}...", s.chars().take(max).collect::<String>())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn acting_guard_always_resets_flag_even_on_early_error() {
+        let flag = AtomicBool::new(false);
+        let guard = SafetyGuard::default();
+        // Coordinate far outside any virtual screen must fail bounds check and still reset flag
+        let res = execute_action(
+            &DesktopAction::Click {
+                x: -999_999,
+                y: -999_999,
+            },
+            &guard,
+            Some((1920, 1080)),
+            Some(&flag),
+        );
+        assert!(res.is_err());
+        assert!(!flag.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn parse_hotkey_list_rejects_unknown_keys() {
+        assert!(parse_hotkey_list(&["win".into(), "printscreen".into()]).is_err());
+        assert!(parse_hotkey_list(&[]).is_err());
+        assert_eq!(
+            parse_hotkey_list(&["ctrl".into(), "c".into()]).unwrap().len(),
+            2
+        );
     }
 }
