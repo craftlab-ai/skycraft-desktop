@@ -1,3 +1,4 @@
+use crate::win_hooks;
 use anyhow::{Context, Result, anyhow};
 use serde::Serialize;
 use uiautomation::UIAutomation;
@@ -5,6 +6,8 @@ use uiautomation::controls::ControlType;
 use uiautomation::patterns::{
     UIInvokePattern, UISelectionItemPattern, UITogglePattern, UIValuePattern,
 };
+use uiautomation::types::{TreeScope, UIProperty};
+use uiautomation::variants::Variant;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct UiNode {
@@ -17,6 +20,9 @@ pub struct UiNode {
 #[derive(Debug, Clone, Serialize)]
 pub struct UiSnapshot {
     pub active_window: String,
+    /// All visible top-level windows currently on screen (checked for fail-closed privacy).
+    #[serde(skip)]
+    pub visible_windows: Vec<String>,
     pub elements: Vec<UiNode>,
     /// Screen-space bounding boxes `(left, top, right, bottom)` of detected password inputs
     /// so `capture.rs` paints solid black rectangles over them before encoding JPEG.
@@ -24,35 +30,84 @@ pub struct UiSnapshot {
     pub password_rects: Vec<(i32, i32, i32, i32)>,
 }
 
-/// Inspects the active non-Skycraft top-level window via Windows UI Automation.
-/// Collects interactive elements AND password field bounds (fail-closed privacy).
+/// Inspects the active non-Skycraft top-level window (plus deep `IsPassword` fields across
+/// visible windows) via Windows UI Automation. Fails closed if password inspection fails.
 pub fn snapshot_active_ui(max_elements: usize) -> Result<UiSnapshot> {
     let automation = UIAutomation::new().context("Falha ao inicializar Windows UI Automation")?;
     let (window, active_window) = resolve_target_window(&automation)?;
 
-    let mut elements = Vec::new();
+    let mut visible_windows = win_hooks::visible_window_titles();
+    if let Some(fg) = win_hooks::foreground_window_title()
+        && !fg.eq_ignore_ascii_case("skycraft")
+        && !visible_windows.iter().any(|t| t == &fg)
+    {
+        visible_windows.push(fg);
+    }
+
     let mut password_rects = Vec::new();
+
+    // 1. Deep native Win32 UIA search (`TreeScope::Descendants`, unlimited depth!) for `IsPassword == true`.
+    //    Reaches deep `<input type="password">` inside Chrome/Edge/Electron (depth 10-20+).
+    let pw_cond = automation
+        .create_property_condition(UIProperty::IsPassword, Variant::from(true), None)
+        .context("Falha ao criar filtro UIA IsPassword")?;
+
+    let target_pw_els = window
+        .find_all(TreeScope::Descendants, &pw_cond)
+        .context("Falha na varredura profunda de campos de senha (fail-closed)")?;
+    collect_element_rects(&target_pw_els, &mut password_rects);
+
+    // Also scan other visible top-level windows (e.g. split-screen browser/password dialog)
+    if let Ok(root) = automation.get_root_element()
+        && let Ok(walker) = automation.get_control_view_walker()
+        && let Ok(mut child) = walker.get_first_child(&root)
+    {
+        for _ in 0..16 {
+            let name = child.get_name().unwrap_or_default();
+            let is_win = child
+                .get_control_type()
+                .map(|c| c == ControlType::Window)
+                .unwrap_or(false);
+            let visible = child
+                .get_bounding_rectangle()
+                .map(|r| r.get_width() > 150 && r.get_height() > 100)
+                .unwrap_or(false);
+            if is_win
+                && visible
+                && !name.eq_ignore_ascii_case("skycraft")
+                && !name.eq_ignore_ascii_case("program manager")
+                && name != active_window
+                && let Ok(other_pws) = child.find_all(TreeScope::Descendants, &pw_cond)
+            {
+                collect_element_rects(&other_pws, &mut password_rects);
+            }
+            match walker.get_next_sibling(&child) {
+                Ok(next) => child = next,
+                Err(_) => break,
+            }
+        }
+    }
+
+    // 2. Collect interactive elements from the active window (including negative multi-monitor coords)
+    let (min_x, min_y, max_x, max_y) = win_hooks::virtual_screen_bounds();
+    let mut elements = Vec::new();
     let matcher = automation
         .create_matcher()
         .from(window)
-        .depth(6)
-        .timeout(400);
+        .depth(8)
+        .timeout(500);
 
     if let Ok(found) = matcher.find_all() {
         for el in found {
-            // Fail-closed password detection: mask bounds and never expose password fields
-            if el.is_password().unwrap_or(false) {
-                if let Ok(rect) = el.get_bounding_rectangle()
-                    && rect.get_width() > 2
-                    && rect.get_height() > 2
-                {
-                    password_rects.push((
-                        rect.get_left(),
-                        rect.get_top(),
-                        rect.get_right(),
-                        rect.get_bottom(),
-                    ));
-                }
+            let ct = el.get_control_type().ok();
+            // Fail-closed on Edit fields: if `is_password()` fails on an Edit control, mask it!
+            let is_pw = match el.is_password() {
+                Ok(true) => true,
+                Ok(false) => false,
+                Err(_) => matches!(ct, Some(ControlType::Edit)),
+            };
+            if is_pw {
+                push_rect_if_valid(&el, &mut password_rects);
                 continue;
             }
 
@@ -60,7 +115,7 @@ pub fn snapshot_active_ui(max_elements: usize) -> Result<UiSnapshot> {
                 continue;
             }
 
-            let Ok(ct) = el.get_control_type() else {
+            let Some(ct) = ct else {
                 continue;
             };
             if !is_interactive(ct) {
@@ -84,7 +139,7 @@ pub fn snapshot_active_ui(max_elements: usize) -> Result<UiSnapshot> {
 
             let cx = rect.get_left() + w / 2;
             let cy = rect.get_top() + h / 2;
-            if cx < 0 || cy < 0 {
+            if cx < min_x || cy < min_y || cx >= max_x || cy >= max_y {
                 continue;
             }
 
@@ -99,14 +154,55 @@ pub fn snapshot_active_ui(max_elements: usize) -> Result<UiSnapshot> {
 
     Ok(UiSnapshot {
         active_window,
+        visible_windows,
         elements,
         password_rects,
     })
 }
 
+fn collect_element_rects(
+    elements: &[uiautomation::UIElement],
+    out: &mut Vec<(i32, i32, i32, i32)>,
+) {
+    for el in elements {
+        push_rect_if_valid(el, out);
+    }
+}
+
+fn push_rect_if_valid(el: &uiautomation::UIElement, out: &mut Vec<(i32, i32, i32, i32)>) {
+    if let Ok(rect) = el.get_bounding_rectangle()
+        && rect.get_width() > 2
+        && rect.get_height() > 2
+    {
+        let tuple = (
+            rect.get_left(),
+            rect.get_top(),
+            rect.get_right(),
+            rect.get_bottom(),
+        );
+        if !out.contains(&tuple) {
+            out.push(tuple);
+        }
+    }
+}
+
+fn element_center(el: &uiautomation::UIElement) -> Option<(i32, i32)> {
+    let rect = el.get_bounding_rectangle().ok()?;
+    let w = rect.get_width();
+    let h = rect.get_height();
+    if w <= 1 || h <= 1 {
+        return None;
+    }
+    Some((rect.get_left() + w / 2, rect.get_top() + h / 2))
+}
+
 /// Invokes a UI control (button/checkbox/tab/menu) directly via Windows UI Automation
-/// (`InvokePattern` / `TogglePattern` / `SelectionItemPattern`) WITHOUT moving the mouse.
-pub fn uia_invoke_by_name(target_name: &str) -> Result<String> {
+/// (`InvokePattern` / `TogglePattern` / `SelectionItemPattern`) WITHOUT moving the real mouse.
+/// Calls `on_target(cx, cy)` before invoking so the Skycraft virtual arrow can glide to the button.
+pub fn uia_invoke_by_name<F>(target_name: &str, mut on_target: F) -> Result<String>
+where
+    F: FnMut(i32, i32) -> Result<()>,
+{
     let automation = UIAutomation::new().context("Falha ao inicializar UI Automation")?;
     let (window, _) = resolve_target_window(&automation)?;
     let needle = target_name.trim().to_lowercase();
@@ -114,22 +210,27 @@ pub fn uia_invoke_by_name(target_name: &str) -> Result<String> {
     let found = automation
         .create_matcher()
         .from(window)
-        .depth(7)
-        .timeout(500)
+        .depth(9)
+        .timeout(600)
         .find_all()
         .context("Falha ao buscar controles UIA")?;
 
     // Pass 1: exact match; Pass 2: partial `contains` fallback (if needle >= 3 chars)
     let mut partial_candidate = None;
     for el in found {
-        if el.is_password().unwrap_or(false) {
+        if el.is_password().unwrap_or(true) {
             continue;
         }
         let name = el.get_name().unwrap_or_default();
         let lower = name.trim().to_lowercase();
         if lower == needle {
-            if let Some(msg) = try_invoke_element(&el, &name)? {
-                return Ok(msg);
+            if has_invoke_pattern(&el) {
+                if let Some((cx, cy)) = element_center(&el) {
+                    on_target(cx, cy)?;
+                }
+                if let Some(msg) = try_invoke_element(&el, &name)? {
+                    return Ok(msg);
+                }
             }
         } else if partial_candidate.is_none() && needle.len() >= 3 && lower.contains(&needle) {
             partial_candidate = Some((el, name));
@@ -137,14 +238,25 @@ pub fn uia_invoke_by_name(target_name: &str) -> Result<String> {
     }
 
     if let Some((el, name)) = partial_candidate
-        && let Some(msg) = try_invoke_element(&el, &name)?
+        && has_invoke_pattern(&el)
     {
-        return Ok(msg);
+        if let Some((cx, cy)) = element_center(&el) {
+            on_target(cx, cy)?;
+        }
+        if let Some(msg) = try_invoke_element(&el, &name)? {
+            return Ok(msg);
+        }
     }
 
     Err(anyhow!(
         "Controle UIA \"{target_name}\" não encontrado ou sem Invoke/Toggle/Select"
     ))
+}
+
+fn has_invoke_pattern(el: &uiautomation::UIElement) -> bool {
+    el.get_pattern::<UIInvokePattern>().is_ok()
+        || el.get_pattern::<UITogglePattern>().is_ok()
+        || el.get_pattern::<UISelectionItemPattern>().is_ok()
 }
 
 fn try_invoke_element(el: &uiautomation::UIElement, name: &str) -> Result<Option<String>> {
@@ -167,8 +279,12 @@ fn try_invoke_element(el: &uiautomation::UIElement, name: &str) -> Result<Option
 }
 
 /// Sets text directly into a non-password input field via Windows UI Automation `ValuePattern`
-/// WITHOUT moving the mouse or touching the physical keyboard.
-pub fn uia_set_value_by_name(target_name: &str, text: &str) -> Result<String> {
+/// WITHOUT moving the real mouse or touching the physical keyboard.
+/// Calls `on_target(cx, cy)` before setting text so the Skycraft virtual arrow & typing bubble show.
+pub fn uia_set_value_by_name<F>(target_name: &str, text: &str, mut on_target: F) -> Result<String>
+where
+    F: FnMut(i32, i32) -> Result<()>,
+{
     let automation = UIAutomation::new().context("Falha ao inicializar UI Automation")?;
     let (window, _) = resolve_target_window(&automation)?;
     let needle = target_name.trim().to_lowercase();
@@ -176,8 +292,8 @@ pub fn uia_set_value_by_name(target_name: &str, text: &str) -> Result<String> {
     let found = automation
         .create_matcher()
         .from(window)
-        .depth(7)
-        .timeout(500)
+        .depth(9)
+        .timeout(600)
         .find_all()
         .context("Falha ao buscar campos UIA")?;
 
@@ -186,12 +302,15 @@ pub fn uia_set_value_by_name(target_name: &str, text: &str) -> Result<String> {
         let name = el.get_name().unwrap_or_default();
         let lower = name.trim().to_lowercase();
         if lower == needle {
-            if el.is_password().unwrap_or(false) {
+            if el.is_password().unwrap_or(true) {
                 return Err(anyhow!(
                     "Bloqueio de privacidade: recusado preencher campo de senha \"{name}\""
                 ));
             }
             if let Ok(val) = el.get_pattern::<UIValuePattern>() {
+                if let Some((cx, cy)) = element_center(&el) {
+                    on_target(cx, cy)?;
+                }
                 val.set_value(text)
                     .map_err(|e| anyhow!("ValuePattern falhou em \"{name}\": {e}"))?;
                 return Ok(format!("UIA Value (sem mouse) em \"{name}\""));
@@ -199,7 +318,7 @@ pub fn uia_set_value_by_name(target_name: &str, text: &str) -> Result<String> {
         } else if partial_candidate.is_none()
             && needle.len() >= 3
             && lower.contains(&needle)
-            && !el.is_password().unwrap_or(false)
+            && !el.is_password().unwrap_or(true)
         {
             partial_candidate = Some((el, name));
         }
@@ -208,6 +327,9 @@ pub fn uia_set_value_by_name(target_name: &str, text: &str) -> Result<String> {
     if let Some((el, name)) = partial_candidate
         && let Ok(val) = el.get_pattern::<UIValuePattern>()
     {
+        if let Some((cx, cy)) = element_center(&el) {
+            on_target(cx, cy)?;
+        }
         val.set_value(text)
             .map_err(|e| anyhow!("ValuePattern falhou em \"{name}\": {e}"))?;
         return Ok(format!("UIA Value (sem mouse) em \"{name}\""));

@@ -1,5 +1,7 @@
+use crate::app_index;
 use crate::capture;
 use crate::control::{self, DesktopAction};
+use crate::cursor_overlay;
 use crate::fast_commands;
 use crate::providers::{self, ProviderKind, StepContext};
 use crate::safety::SafetyGuard;
@@ -66,7 +68,8 @@ pub async fn run_goal(
     // 1. Antigravity Full Power Mode (autonomous browser, web search, skills, MCPs, knowledge)
     //    Whenever Antigravity is selected and the user isn't explicitly asking to click/type
     //    inside a local native Windows app, unleash agy's full native toolset!
-    if provider == ProviderKind::Antigravity && !needs_local_desktop_control(&goal) {
+    if provider == ProviderKind::Antigravity && !needs_local_desktop_control_with_guard(&goal, &guard)
+    {
         emit(AgentEvent::Thinking("Antigravity (Web/Skills)...".into()));
         match providers::request_antigravity_full(&goal, &history, &guard).await {
             Ok(answer) => {
@@ -92,16 +95,45 @@ pub async fn run_goal(
     // 2. Fast conversational path for non-Antigravity providers (Claude/Codex/Gemini)
     if is_likely_pure_chat(&goal) {
         emit(AgentEvent::Thinking("Respondendo...".into()));
-        if let Ok(decision) = providers::request_fast_chat(provider, &goal, &history, &guard).await
-        {
-            if guard.is_killed() {
+        match providers::request_fast_chat(provider, &goal, &history, &guard).await {
+            Ok(decision) => {
+                if guard.is_killed() {
+                    return;
+                }
+                let (_thought, actions, _, _) = decision.into_action_list();
+                if let Some(DesktopAction::Reply { message } | DesktopAction::Done { message }) =
+                    actions.first()
+                {
+                    emit(AgentEvent::Finished(message.clone()));
+                    return;
+                }
+            }
+            Err(e) => {
+                if guard.is_killed() {
+                    return;
+                }
+                emit(AgentEvent::Error(format!("Erro IA: {e}")));
                 return;
             }
-            let (_thought, actions, _, _) = decision.into_action_list();
-            if let Some(DesktopAction::Reply { message } | DesktopAction::Done { message }) =
-                actions.first()
-            {
-                emit(AgentEvent::Finished(message.clone()));
+        }
+    }
+
+    // 2.5. Speculative Fast-Path pre-launch for compound commands ("abre o Spotify e toca rock")
+    //      Opens/focuses the native app BEFORE Step 1's screenshot, eliminating 1-2 LLM turns.
+    let prelaunch_goal = goal.clone();
+    let prelaunch_guard = guard.clone();
+    if let Ok(Some(prelaunch_msg)) = tokio::task::spawn_blocking(move || {
+        fast_commands::try_prelaunch_compound(&prelaunch_goal, &prelaunch_guard)
+    })
+    .await
+    {
+        emit(AgentEvent::Log(format!("[Fast-Path] {prelaunch_msg}")));
+        history.push(format!("[Fast-Path] {prelaunch_msg}"));
+        tokio::select! {
+            _ = tokio::time::sleep(Duration::from_millis(450)) => {}
+            _ = guard.cancelled() => {
+                cursor_overlay::hide();
+                emit(AgentEvent::Error("Interrompido.".into()));
                 return;
             }
         }
@@ -111,6 +143,7 @@ pub async fn run_goal(
 
     for step in 1..=max_steps {
         if guard.is_killed() {
+            cursor_overlay::hide();
             emit(AgentEvent::Error("Interrompido.".into()));
             return;
         }
@@ -119,22 +152,39 @@ pub async fn run_goal(
             "Vendo tela ({step}/{max_steps})..."
         )));
 
-        // Inspect UI tree FIRST so detected password field rects are black-masked in the screenshot
+        // Fail-closed privacy: NEVER capture a screenshot if UI Automation inspection fails
         let ui_snapshot = match tokio::task::spawn_blocking(|| ui_tree::snapshot_active_ui(45))
             .await
         {
             Ok(Ok(s)) => s,
-            _ => ui_tree::UiSnapshot {
-                active_window: "Desconhecida".into(),
-                elements: Vec::new(),
-                password_rects: Vec::new(),
-            },
+            Ok(Err(e)) => {
+                emit(AgentEvent::Error(format!(
+                    "Privacidade (fail-closed): captura bloqueada porque a inspeção UIA falhou ({e})."
+                )));
+                return;
+            }
+            Err(e) => {
+                emit(AgentEvent::Error(format!(
+                    "Privacidade (fail-closed): erro interno na inspeção UIA ({e})."
+                )));
+                return;
+            }
         };
 
         if guard.is_sensitive_window(&ui_snapshot.active_window) {
             emit(AgentEvent::Error(format!(
                 "Privacidade: janela sensível (\"{}\").",
                 ui_snapshot.active_window
+            )));
+            return;
+        }
+        if let Some(sens_win) = ui_snapshot
+            .visible_windows
+            .iter()
+            .find(|title| guard.is_sensitive_window(title))
+        {
+            emit(AgentEvent::Error(format!(
+                "Privacidade: janela sensível visível na tela (\"{sens_win}\")."
             )));
             return;
         }
@@ -161,6 +211,19 @@ pub async fn run_goal(
             provider.label()
         )));
 
+        let open_windows: Vec<String> = app_index::list_open_windows(&guard)
+            .into_iter()
+            .take(12)
+            .map(|w| {
+                if w.process_name.is_empty() {
+                    w.title
+                } else {
+                    format!("{} ({})", w.title, w.process_name)
+                }
+            })
+            .collect();
+        let suggested_apps = app_index::suggest_top_apps(&goal, 5);
+
         let step_ctx = StepContext {
             goal: &goal,
             step_index: step,
@@ -168,6 +231,8 @@ pub async fn run_goal(
             frame: &frame,
             ui_snapshot: &ui_snapshot,
             history: &history,
+            open_windows: &open_windows,
+            suggested_apps: &suggested_apps,
         };
 
         let decision = match providers::request_next_action(provider, &step_ctx, &guard).await {
@@ -191,15 +256,24 @@ pub async fn run_goal(
             return;
         }
 
-        // Check if any action in the batch requires safety confirmation
-        let detected_risk = actions
+        // Check ALL actions in the batch for safety risks; never let AI override SafetyGuard warnings
+        let detected_risks: Vec<String> = actions
             .iter()
-            .find_map(|a| guard.detect_risky_action(a));
+            .filter_map(|a| guard.detect_risky_action(a))
+            .collect();
 
-        if ai_needs_confirm || detected_risk.is_some() {
-            let prompt_msg = ai_confirm_prompt
-                .or(detected_risk)
-                .unwrap_or_else(|| thought.clone());
+        if ai_needs_confirm || !detected_risks.is_empty() {
+            let prompt_msg = if !detected_risks.is_empty() {
+                let risk_summary = detected_risks.join("; ");
+                match ai_confirm_prompt {
+                    Some(ai_msg) if !ai_msg.trim().is_empty() => {
+                        format!("{risk_summary} ({ai_msg})")
+                    }
+                    _ => risk_summary,
+                }
+            } else {
+                ai_confirm_prompt.unwrap_or_else(|| thought.clone())
+            };
 
             let (resp_tx, resp_rx) = oneshot::channel::<bool>();
             emit(AgentEvent::ConfirmationRequired {
@@ -336,11 +410,17 @@ pub async fn run_goal(
     )));
 }
 
-/// Returns true ONLY when the user explicitly asks to manipulate local native Windows UI
-/// (clicking on screen, typing into a local app, scrolling a local window, inspecting screen).
+/// Returns true when the user explicitly asks to manipulate local native Windows UI
+/// (clicking on screen, typing into a local app, scrolling a local window, inspecting screen,
+/// or acting inside an installed native Windows app / open window).
 /// Everything else (web browsing, shopping, research, coding, files, skills, chat) uses
 /// Antigravity's full autonomous browser + skills + knowledge engine directly!
+#[cfg_attr(not(test), allow(dead_code))]
 fn needs_local_desktop_control(goal: &str) -> bool {
+    needs_local_desktop_control_with_guard(goal, &SafetyGuard::default())
+}
+
+fn needs_local_desktop_control_with_guard(goal: &str, guard: &SafetyGuard) -> bool {
     let lower = goal.to_lowercase();
     let phrase_triggers = [
         "duplo clique",
@@ -378,9 +458,14 @@ fn needs_local_desktop_control(goal: &str) -> bool {
         "copia",
         "cola",
     ];
-    lower
+    if lower
         .split(|c: char| !c.is_alphanumeric())
         .any(|w| word_triggers.contains(&w))
+    {
+        return true;
+    }
+
+    app_index::mentions_local_app_with_intent(goal, guard)
 }
 
 fn is_likely_pure_chat(goal: &str) -> bool {
@@ -446,7 +531,9 @@ mod tests {
         assert!(!needs_local_desktop_control("pesquisa receita de bolo de chocolate"));
         assert!(!needs_local_desktop_control("como trocar minha password no site"));
         assert!(!needs_local_desktop_control("busca passagens para o Rio"));
+        assert!(!needs_local_desktop_control("o que é docker"));
         assert!(needs_local_desktop_control("abre o excel e soma a coluna"));
+        assert!(needs_local_desktop_control("abre o terminal e lista a pasta"));
         assert!(needs_local_desktop_control("clica no botão enviar na tela"));
         assert!(needs_local_desktop_control("cola o texto aqui"));
     }
