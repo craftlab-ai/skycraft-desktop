@@ -1,8 +1,10 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod agent;
+mod app_index;
 mod capture;
 mod control;
+mod cursor_overlay;
 mod fast_commands;
 mod providers;
 mod safety;
