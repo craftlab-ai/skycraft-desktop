@@ -5,34 +5,64 @@
 //! Codex, Cursor) over JSON-RPC 2.0 on stdin/stdout — never opening the GUI orb.
 
 use crate::app_index;
+use crate::browser_cdp;
 use crate::capture;
 use crate::control::{self, DesktopAction};
 use crate::cursor_overlay;
 use crate::safety::SafetyGuard;
 use crate::screen_overlay::{self, AnnotationColor};
-use crate::som;
+use crate::som::{self, SomOverlayResult};
 use crate::ui_tree;
 use base64::Engine;
 use serde_json::{Value, json};
 use std::io::{self, BufRead, Write};
+use std::sync::Mutex;
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Last Set-of-Marks map produced by `skycraft_capture_screen(som=true)` so external agents
+/// can call `som_click` with the badge ids they saw in the screenshot.
+static LAST_SOM: Mutex<Option<SomOverlayResult>> = Mutex::new(None);
+/// Last CDP DOM snapshot returned by `skycraft_ui_tree` (for `browser_click` / `browser_type`).
+static LAST_CDP: Mutex<Option<browser_cdp::CdpPageSnapshot>> = Mutex::new(None);
+
+/// Makes the headless MCP process Per-Monitor-V2 DPI aware so `xcap` physical pixels, UIA
+/// coordinates, password masks, SoM badges and `virtual_screen_bounds()` share ONE coordinate space
+/// (otherwise a 125% scaled display shifts every badge/mask by 25%).
+fn enable_per_monitor_dpi_awareness() {
+    #[cfg(target_os = "windows")]
+    unsafe {
+        use windows_sys::Win32::UI::HiDpi::{
+            DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+        };
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
 /// Runs the blocking JSON-RPC 2.0 MCP server over `stdin` / `stdout`.
 pub fn run_stdio_server() -> anyhow::Result<()> {
+    enable_per_monitor_dpi_awareness();
     let guard = SafetyGuard::default();
     cursor_overlay::ensure_started();
     screen_overlay::ensure_started();
 
     let stdin = io::stdin();
+    let mut reader = stdin.lock();
     let stdout = io::stdout();
     let mut out = stdout.lock();
+    let mut raw_bytes = Vec::with_capacity(4096);
 
-    for line in stdin.lock().lines() {
-        let Ok(raw) = line else {
-            break;
-        };
-        let trimmed = raw.trim();
+    loop {
+        raw_bytes.clear();
+        // Byte-level read: invalid UTF-8 from a client must NEVER silently kill the server
+        match reader.read_until(b'\n', &mut raw_bytes) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+        let raw = String::from_utf8_lossy(&raw_bytes);
+        let trimmed = raw.trim().trim_start_matches('\u{feff}');
         if trimmed.is_empty() {
             continue;
         }
@@ -279,6 +309,9 @@ fn handle_capture_screen(args: &Value, guard: &SafetyGuard) -> Value {
 
     match capture::capture_primary_screen_with_som(&ui_snapshot.password_rects, som_nodes) {
         Ok((frame, som_res)) => {
+            if enable_som {
+                *LAST_SOM.lock().unwrap_or_else(|e| e.into_inner()) = Some(som_res.clone());
+            }
             let mut resp = json!({
                 "path": frame.path.display().to_string(),
                 "screen_width": frame.screen_width,
@@ -314,12 +347,28 @@ fn handle_ui_tree(args: &Value, guard: &SafetyGuard) -> Value {
                 ));
             }
             let is_web = som::is_web_or_electron_window(&snap.active_window, "");
-            tool_ok(json!({
+            let mut resp = json!({
                 "active_window": snap.active_window,
                 "is_web_or_electron": is_web,
                 "masked_password_fields": snap.password_rects.len(),
                 "elements": snap.elements
-            }))
+            });
+            // Real browser DOM via CDP (only when the CDP tab matches the active window title
+            // and neither title nor URL is sensitive) so clients can use browser_click/type.
+            let cdp = if browser_cdp::is_cdp_available() {
+                browser_cdp::snapshot_active_page_dom(&snap.active_window, max_el)
+                    .filter(|c| {
+                        !guard.is_sensitive_window(&c.tab_title)
+                            && !guard.is_sensitive_window(&c.tab_url)
+                    })
+            } else {
+                None
+            };
+            if let Some(ref c) = cdp {
+                resp["cdp_dom"] = json!(c.prompt_table());
+            }
+            *LAST_CDP.lock().unwrap_or_else(|e| e.into_inner()) = cdp;
+            tool_ok(resp)
         }
         Err(e) => tool_err(format!("Falha ao inspecionar árvore UIA: {e}")),
     }
@@ -338,6 +387,55 @@ fn handle_execute_action(args: &Value, guard: &SafetyGuard) -> Value {
         .and_then(|v| v.as_bool())
         .unwrap_or(false);
 
+    // Resolve Set-of-Marks badge ids against the last SoM capture (risk-checked by badge name)
+    let action = match action {
+        DesktopAction::SomClick { id } => {
+            let mark = LAST_SOM
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .as_ref()
+                .and_then(|s| s.resolve(id).cloned());
+            let Some(mark) = mark else {
+                return tool_err(format!(
+                    "Badge SoM [{id}] desconhecido. Chame skycraft_capture_screen com som=true antes."
+                ));
+            };
+            if let Some(risk) =
+                guard.detect_risky_action(&DesktopAction::UiClick { name: mark.name.clone() })
+                && !confirmed
+            {
+                return tool_err(format!(
+                    "Ação bloqueada pelo SafetyGuard (requer confirmed=true): {risk}"
+                ));
+            }
+            DesktopAction::Click { x: mark.x, y: mark.y }
+        }
+        DesktopAction::BrowserClick { id } => {
+            return run_cdp_action(guard, confirmed, id, None, false);
+        }
+        DesktopAction::BrowserType {
+            id,
+            ref text,
+            press_enter,
+        } => {
+            if let Some(risk) = guard.detect_risky_action(&action)
+                && !confirmed
+            {
+                return tool_err(format!(
+                    "Ação bloqueada pelo SafetyGuard (requer confirmed=true): {risk}"
+                ));
+            }
+            return run_cdp_action(
+                guard,
+                confirmed,
+                id,
+                Some(text.as_str()),
+                press_enter.unwrap_or(false),
+            );
+        }
+        other => other,
+    };
+
     if let Some(risk) = guard.detect_risky_action(&action)
         && !confirmed
     {
@@ -350,6 +448,42 @@ fn handle_execute_action(args: &Value, guard: &SafetyGuard) -> Value {
     match control::execute_action(&action, guard, bounds, None) {
         Ok(summary) => tool_ok(json!({ "ok": true, "summary": summary })),
         Err(e) => tool_err(format!("Falha ao executar ação: {e}")),
+    }
+}
+
+fn run_cdp_action(
+    guard: &SafetyGuard,
+    confirmed: bool,
+    id: usize,
+    text: Option<&str>,
+    press_enter: bool,
+) -> Value {
+    let snap = LAST_CDP.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let Some(snap) = snap else {
+        return tool_err(
+            "Nenhum DOM CDP ativo. Abra o navegador CDP e chame skycraft_ui_tree antes de browser_click/browser_type.",
+        );
+    };
+    let Some(el) = snap.resolve(id) else {
+        return tool_err(format!("Elemento CDP [{id}] não existe no último snapshot DOM."));
+    };
+    if text.is_none()
+        && let Some(risk) = guard.detect_risky_action(&DesktopAction::UiClick {
+            name: el.label.clone(),
+        })
+        && !confirmed
+    {
+        return tool_err(format!(
+            "Ação bloqueada pelo SafetyGuard (requer confirmed=true): {risk}"
+        ));
+    }
+    let res = match text {
+        Some(t) => browser_cdp::type_into_element(&snap.ws_url, id, t, press_enter),
+        None => browser_cdp::click_element(&snap.ws_url, id),
+    };
+    match res {
+        Ok(summary) => tool_ok(json!({ "ok": true, "summary": summary })),
+        Err(e) => tool_err(format!("Falha CDP: {e}")),
     }
 }
 
@@ -472,5 +606,56 @@ mod tests {
             &guard,
         );
         assert!(resp.is_none());
+    }
+
+    #[test]
+    fn mcp_som_click_checks_safety_guard_against_cached_badge_name() {
+        let guard = SafetyGuard::default();
+        *LAST_SOM.lock().unwrap_or_else(|e| e.into_inner()) = Some(SomOverlayResult {
+            marks: vec![crate::som::SomMark {
+                id: 7,
+                x: 500,
+                y: 300,
+                name: "Excluir conta".to_string(),
+                control_type: "Button".to_string(),
+            }],
+        });
+
+        let resp = handle_jsonrpc_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "skycraft_execute_action",
+                    "arguments": {
+                        "action": { "type": "som_click", "id": 7 }
+                    }
+                }
+            }),
+            &guard,
+        )
+        .unwrap();
+        assert_eq!(resp["result"]["isError"], true);
+        let msg = resp["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(msg.contains("SafetyGuard") && msg.contains("confirmed=true"));
+
+        let missing = handle_jsonrpc_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "skycraft_execute_action",
+                    "arguments": {
+                        "action": { "type": "som_click", "id": 999 }
+                    }
+                }
+            }),
+            &guard,
+        )
+        .unwrap();
+        assert_eq!(missing["result"]["isError"], true);
+        *LAST_SOM.lock().unwrap_or_else(|e| e.into_inner()) = None;
     }
 }
