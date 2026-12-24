@@ -83,6 +83,17 @@ pub fn cdp_port() -> u16 {
         .unwrap_or(DEFAULT_CDP_PORT)
 }
 
+/// Returns true only for Chromium-based browsers that expose the DevTools Protocol (CDP),
+/// preventing background Chrome CDP tabs from leaking into Firefox or Electron prompts.
+pub fn is_chromium_process(process_name: &str) -> bool {
+    let lower = process_name.trim().to_lowercase();
+    let stem = lower.strip_suffix(".exe").unwrap_or(&lower);
+    matches!(
+        stem,
+        "chrome" | "msedge" | "brave" | "chromium" | "opera" | "vivaldi" | "arc"
+    )
+}
+
 /// Fast non-blocking probe (< 40ms) to check if a local Chromium browser exposes CDP.
 pub fn is_cdp_available() -> bool {
     let addr: SocketAddr = ([127, 0, 0, 1], cdp_port()).into();
@@ -98,8 +109,9 @@ pub fn list_page_targets() -> Result<Vec<CdpTarget>> {
     let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
     let _ = stream.set_write_timeout(Some(Duration::from_millis(400)));
 
+    // Use HTTP/1.0 so Chromium never wraps `/json/list` in `Transfer-Encoding: chunked`
     let req = format!(
-        "GET /json/list HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
+        "GET /json/list HTTP/1.0\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     );
     stream.write_all(req.as_bytes())?;
 
@@ -155,6 +167,8 @@ pub fn snapshot_active_page_dom(window_title: &str, max_elements: usize) -> Opti
     let js = format!(
         r#"(function() {{
             const limit = {max_elements};
+            // Clear stale IDs from previous turns so querySelector never clicks an old scrolled element
+            document.querySelectorAll('[data-skycraft-id]').forEach(e => e.removeAttribute('data-skycraft-id'));
             const sels = 'a[href], button, input:not([type="password"]), textarea, select, [contenteditable="true"], [role="button"], [role="link"], [role="textbox"], [role="menuitem"], [role="tab"], [role="checkbox"], [role="switch"]';
             const nodes = Array.from(document.querySelectorAll(sels));
             const vw = window.innerWidth || 1280;
@@ -398,21 +412,51 @@ fn cdp_command(ws_url: &str, method: &str, params: Value) -> Result<Value> {
     stream.write_all(&frame)?;
     stream.flush()?;
 
-    for _ in 0..32 {
-        let (opcode, data) = read_ws_server_frame(&mut reader)?;
+    let mut assembled = Vec::new();
+    let mut in_text_msg = false;
+
+    for _ in 0..128 {
+        let (fin, opcode, data) = read_ws_server_frame(&mut reader)?;
         if opcode == 0x8 {
             return Err(anyhow!("Conexão WebSocket CDP fechada pelo navegador"));
         }
         if opcode == 0x9 {
-            // Ping -> reply with masked Pong
+            // Ping -> reply with masked Pong (RFC 6455 allows control frames mid-fragment)
             let pong = encode_ws_client_frame(0xA, &data);
             let _ = stream.write_all(&pong);
             continue;
         }
-        if opcode != 0x1 {
+        if opcode == 0xA {
             continue;
         }
-        let Ok(val) = serde_json::from_slice::<Value>(&data) else {
+
+        let complete_msg: Vec<u8> = match opcode {
+            0x1 => {
+                if fin {
+                    in_text_msg = false;
+                    assembled.clear();
+                    data
+                } else {
+                    assembled.clear();
+                    assembled.extend_from_slice(&data);
+                    in_text_msg = true;
+                    continue;
+                }
+            }
+            0x0 if in_text_msg => {
+                if assembled.len().saturating_add(data.len()) <= 8 * 1024 * 1024 {
+                    assembled.extend_from_slice(&data);
+                }
+                if !fin {
+                    continue;
+                }
+                in_text_msg = false;
+                std::mem::take(&mut assembled)
+            }
+            _ => continue,
+        };
+
+        let Ok(val) = serde_json::from_slice::<Value>(&complete_msg) else {
             continue;
         };
         if val.get("id").and_then(|v| v.as_u64()) == Some(1) {
@@ -461,9 +505,10 @@ fn encode_ws_client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
     out
 }
 
-fn read_ws_server_frame<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>)> {
+fn read_ws_server_frame<R: Read>(reader: &mut R) -> Result<(bool, u8, Vec<u8>)> {
     let mut hdr = [0u8; 2];
     reader.read_exact(&mut hdr)?;
+    let fin = (hdr[0] & 0x80) != 0;
     let opcode = hdr[0] & 0x0F;
     let masked = (hdr[1] & 0x80) != 0;
     let len_code = (hdr[1] & 0x7F) as u64;
@@ -494,7 +539,7 @@ fn read_ws_server_frame<R: Read>(reader: &mut R) -> Result<(u8, Vec<u8>)> {
             *b ^= m[i % 4];
         }
     }
-    Ok((opcode, data))
+    Ok((fin, opcode, data))
 }
 
 #[cfg(test)]
@@ -522,8 +567,38 @@ mod tests {
         let msg = b"{\"id\":1,\"result\":{\"ok\":true}}";
         let encoded = encode_ws_client_text_frame(msg);
         let mut cursor = Cursor::new(encoded);
-        let (opcode, decoded) = read_ws_server_frame(&mut cursor).expect("frame decode");
+        let (fin, opcode, decoded) = read_ws_server_frame(&mut cursor).expect("frame decode");
+        assert!(fin);
         assert_eq!(opcode, 0x1);
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn websocket_fragmented_frames_report_fin_and_continuation_and_chromium_filter_works() {
+        // Frame 1: FIN=0, opcode=0x1 (text start), payload = "{\"id\":1,"
+        let p1 = b"{\"id\":1,";
+        // Frame 2: FIN=1, opcode=0x0 (continuation), payload = "\"result\":{}}"
+        let p2 = b"\"result\":{}}";
+        let mut stream_bytes = Vec::new();
+        stream_bytes.push(0x01); // FIN=0, opcode=1
+        stream_bytes.push(p1.len() as u8);
+        stream_bytes.extend_from_slice(p1);
+        stream_bytes.push(0x80); // FIN=1, opcode=0 (continuation)
+        stream_bytes.push(p2.len() as u8);
+        stream_bytes.extend_from_slice(p2);
+
+        let mut cursor = Cursor::new(stream_bytes);
+        let (fin1, op1, d1) = read_ws_server_frame(&mut cursor).unwrap();
+        let (fin2, op2, d2) = read_ws_server_frame(&mut cursor).unwrap();
+        assert!(!fin1 && op1 == 0x1);
+        assert!(fin2 && op2 == 0x0);
+        let full = [d1, d2].concat();
+        let val: Value = serde_json::from_slice(&full).unwrap();
+        assert_eq!(val["id"], 1);
+
+        assert!(is_chromium_process("chrome.exe"));
+        assert!(is_chromium_process("msedge.exe"));
+        assert!(!is_chromium_process("firefox.exe"));
+        assert!(!is_chromium_process("Code.exe"));
     }
 }
