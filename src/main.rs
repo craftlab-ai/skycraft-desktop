@@ -6,8 +6,12 @@ mod capture;
 mod control;
 mod cursor_overlay;
 mod fast_commands;
+mod mcp;
 mod providers;
 mod safety;
+mod screen_overlay;
+mod som;
+mod tray;
 mod ui;
 mod ui_tree;
 mod voice;
@@ -55,6 +59,17 @@ impl Drop for SingleInstanceGuard {
 }
 
 fn main() -> eframe::Result<()> {
+    // Headless native MCP stdio server mode (`skycraft mcp` / `skycraft --mcp`)
+    if matches!(
+        std::env::args().nth(1).as_deref(),
+        Some("mcp") | Some("--mcp")
+    ) {
+        if let Err(e) = mcp::run_stdio_server() {
+            eprintln!("Erro no servidor MCP Skycraft: {e}");
+        }
+        return Ok(());
+    }
+
     // Prevent duplicate instances from colliding on mic, MCI `skytts`, temp files & hotkeys
     let Some(_instance_guard) = SingleInstanceGuard::acquire() else {
         return Ok(());
@@ -73,11 +88,17 @@ fn main() -> eframe::Result<()> {
     let mut toggle_id = None;
     let mut kill_id = None;
     let mut abort_id = None;
+    let mut text_bar_id = None;
 
     if let Some(ref manager) = hotkey_manager {
         let toggle_hk = HotKey::new(Some(Modifiers::ALT), Code::Space);
         if manager.register(toggle_hk).is_ok() {
             toggle_id = Some(toggle_hk.id());
+        }
+
+        let text_bar_hk = HotKey::new(Some(Modifiers::ALT | Modifiers::SHIFT), Code::Space);
+        if manager.register(text_bar_hk).is_ok() {
+            text_bar_id = Some(text_bar_hk.id());
         }
 
         let kill_hk = HotKey::new(
@@ -117,6 +138,7 @@ fn main() -> eframe::Result<()> {
                 toggle_id,
                 kill_id,
                 abort_id,
+                text_bar_id,
             )))
         }),
     )

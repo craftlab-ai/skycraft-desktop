@@ -1,6 +1,7 @@
 use crate::app_index::{self, LaunchOutcome};
 use crate::cursor_overlay::{self, ClickVisual};
 use crate::safety::SafetyGuard;
+use crate::screen_overlay::{self, AnnotationColor};
 use crate::ui_tree;
 use crate::win_hooks;
 use anyhow::{Result, anyhow};
@@ -27,6 +28,46 @@ pub enum DesktopAction {
     LaunchApp { query: String },
     /// OS-level window switcher via Win32 `EnumWindows` + `SetForegroundWindow`.
     FocusWindow { target: String },
+    /// Clicks an element identified by its visual Set-of-Marks numeric badge (`[1]`, `[2]`, ...).
+    SomClick { id: usize },
+    /// Guide Mode: draws a click-through highlight box over the screen without clicking.
+    AnnotateBox {
+        x: i32,
+        y: i32,
+        width: i32,
+        height: i32,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    /// Guide Mode: draws a click-through arrow pointing to a target on screen.
+    AnnotateArrow {
+        from_x: i32,
+        from_y: i32,
+        to_x: i32,
+        to_y: i32,
+        #[serde(default)]
+        label: Option<String>,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    /// Guide Mode: draws a floating callout text badge on screen.
+    AnnotateLabel {
+        x: i32,
+        y: i32,
+        text: String,
+        #[serde(default)]
+        color: Option<String>,
+        #[serde(default)]
+        ttl_ms: Option<u64>,
+    },
+    /// Clears all active Guide Mode screen annotations.
+    ClearAnnotations,
     Wait { ms: u64 },
     Reply { message: String },
     Done { message: String },
@@ -39,6 +80,7 @@ impl DesktopAction {
             DesktopAction::Click { .. }
                 | DesktopAction::DoubleClick { .. }
                 | DesktopAction::RightClick { .. }
+                | DesktopAction::SomClick { .. }
                 | DesktopAction::UiClick { .. }
                 | DesktopAction::UiType { .. }
                 | DesktopAction::TypeText { .. }
@@ -258,6 +300,76 @@ pub fn execute_action(
         DesktopAction::FocusWindow { target } => {
             let title = app_index::focus_window_by_query(target, guard)?;
             Ok(format!("Focada janela: \"{title}\""))
+        }
+        DesktopAction::SomClick { id } => Err(anyhow!(
+            "SomClick [{id}] precisa ser resolvido contra o mapa Set-of-Marks do frame atual"
+        )),
+        DesktopAction::AnnotateBox {
+            x,
+            y,
+            width,
+            height,
+            label,
+            color,
+            ttl_ms,
+        } => {
+            validate_bounds(*x, *y, bounds)?;
+            screen_overlay::add_box(
+                *x,
+                *y,
+                *width,
+                *height,
+                label.clone(),
+                AnnotationColor::from_name(color.as_deref()),
+                *ttl_ms,
+            );
+            Ok(format!(
+                "Destaque visual em ({x}, {y}, {width}x{height})"
+            ))
+        }
+        DesktopAction::AnnotateArrow {
+            from_x,
+            from_y,
+            to_x,
+            to_y,
+            label,
+            color,
+            ttl_ms,
+        } => {
+            validate_bounds(*to_x, *to_y, bounds)?;
+            screen_overlay::add_arrow(
+                *from_x,
+                *from_y,
+                *to_x,
+                *to_y,
+                label.clone(),
+                AnnotationColor::from_name(color.as_deref()),
+                *ttl_ms,
+            );
+            Ok(format!(
+                "Seta guia de ({from_x}, {from_y}) para ({to_x}, {to_y})"
+            ))
+        }
+        DesktopAction::AnnotateLabel {
+            x,
+            y,
+            text,
+            color,
+            ttl_ms,
+        } => {
+            validate_bounds(*x, *y, bounds)?;
+            screen_overlay::add_label(
+                *x,
+                *y,
+                text.clone(),
+                AnnotationColor::from_name(color.as_deref()),
+                *ttl_ms,
+            );
+            Ok(format!("Legenda guia em ({x}, {y}): \"{}\"", truncate(text, 32)))
+        }
+        DesktopAction::ClearAnnotations => {
+            screen_overlay::clear();
+            Ok("Anotações da tela limpas".into())
         }
         DesktopAction::Wait { ms } => {
             let clamped = (*ms).min(5000);

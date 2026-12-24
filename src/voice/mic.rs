@@ -32,6 +32,7 @@ impl MicListener {
     pub fn start(
         listening_enabled: Arc<AtomicBool>,
         tts_speaking: Arc<AtomicBool>,
+        barge_in_headset: Arc<AtomicBool>,
         mic_level_bits: Arc<AtomicU32>,
         utterance_tx: Sender<MicUtterance>,
     ) -> Result<Self> {
@@ -64,6 +65,7 @@ impl MicListener {
                             sample_rate,
                             &listening_enabled,
                             &tts_speaking,
+                            &barge_in_headset,
                             &mic_level_bits,
                             &utterance_tx,
                             &mut speech_buf,
@@ -92,6 +94,7 @@ impl MicListener {
                             sample_rate,
                             &listening_enabled,
                             &tts_speaking,
+                            &barge_in_headset,
                             &mic_level_bits,
                             &utterance_tx,
                             &mut speech_buf,
@@ -122,6 +125,7 @@ impl MicListener {
                             sample_rate,
                             &listening_enabled,
                             &tts_speaking,
+                            &barge_in_headset,
                             &mic_level_bits,
                             &utterance_tx,
                             &mut speech_buf,
@@ -194,6 +198,7 @@ fn process_samples(
     sample_rate: u32,
     listening_enabled: &AtomicBool,
     tts_speaking: &AtomicBool,
+    barge_in_headset: &AtomicBool,
     mic_level_bits: &AtomicU32,
     utterance_tx: &Sender<MicUtterance>,
     speech_buf: &mut Vec<f32>,
@@ -201,7 +206,10 @@ fn process_samples(
     pre_roll_cap: usize,
     vad: &mut VadState,
 ) {
-    if !listening_enabled.load(Ordering::Relaxed) || tts_speaking.load(Ordering::Relaxed) {
+    let tts_active = tts_speaking.load(Ordering::Relaxed);
+    let allow_barge_in = barge_in_headset.load(Ordering::Relaxed);
+    // Default fail-safe anti-eco: pause mic while TTS speaks unless user enabled Headset Barge-in
+    if !listening_enabled.load(Ordering::Relaxed) || (tts_active && !allow_barge_in) {
         mic_level_bits.store(0.0_f32.to_bits(), Ordering::Relaxed);
         pre_roll.clear();
         if vad.is_speaking {
@@ -230,7 +238,13 @@ fn process_samples(
     if !vad.is_speaking {
         vad.noise_floor = (vad.noise_floor * 0.96 + rms * 0.04).clamp(0.004, 0.04);
     }
-    let dynamic_threshold = (vad.noise_floor * 2.6).max(0.016);
+    let base_threshold = (vad.noise_floor * 2.6).max(0.016);
+    // During Headset Barge-in while TTS plays, require a stronger vocal signal (+45%) to prevent bleed
+    let dynamic_threshold = if tts_active {
+        (base_threshold * 1.45).max(0.028)
+    } else {
+        base_threshold
+    };
 
     let visual_level = ((rms - vad.noise_floor).max(0.0) * 16.0).clamp(0.0, 1.0);
     mic_level_bits.store(visual_level.to_bits(), Ordering::Relaxed);
@@ -241,7 +255,11 @@ fn process_samples(
     let min_speech_dur = Duration::from_millis(350);
     let max_speech_dur = Duration::from_secs(15);
 
-    if rms >= dynamic_threshold {
+    // Spectral speech-band probability (300–3400Hz formants vs. hum/hiss + ZCR)
+    // Only reject opening a NEW utterance on clearly non-vocal stationary hum/hiss.
+    let spectral_ok = vad.is_speaking || speech_band_score(&mono, sample_rate) >= 0.22;
+
+    if rms >= dynamic_threshold && spectral_ok {
         if !vad.is_speaking {
             vad.is_speaking = true;
             vad.speech_start = now;
@@ -373,6 +391,66 @@ fn finalize_utterance(
     vad.reset_utterance();
 }
 
+/// Goertzel single-frequency power estimator (O(N), zero allocations, real-time safe on audio thread).
+fn goertzel_power(samples: &[f32], sample_rate: f32, target_hz: f32) -> f32 {
+    if samples.len() < 16 || target_hz <= 0.0 || target_hz >= sample_rate * 0.48 {
+        return 0.0;
+    }
+    let omega = 2.0 * std::f32::consts::PI * target_hz / sample_rate;
+    let coeff = 2.0 * omega.cos();
+    let mut s0;
+    let mut s1 = 0.0_f32;
+    let mut s2 = 0.0_f32;
+    for &x in samples {
+        s0 = x + coeff * s1 - s2;
+        s2 = s1;
+        s1 = s0;
+    }
+    let power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
+    (power / (samples.len() as f32)).max(0.0)
+}
+
+/// Computes a `[0.0, 1.0]` speech-likelihood score combining Goertzel vocal-formant energy
+/// (300–3400 Hz) against low-frequency hum (60/120 Hz) and high-frequency hiss (5500/7000 Hz),
+/// plus zero-crossing-rate (ZCR) sanity bounds. Rejects AC hum, fan rumble, and crisp keyboard hiss.
+pub fn speech_band_score(samples: &[f32], sample_rate: u32) -> f32 {
+    if samples.len() < 32 || sample_rate < 8_000 {
+        return 1.0;
+    }
+    // Check at most 512 samples for constant < 30 µs audio-thread latency
+    let slice = if samples.len() > 512 {
+        &samples[samples.len() - 512..]
+    } else {
+        samples
+    };
+    let sr = sample_rate as f32;
+
+    // Constant DC / synthetic flat signals have 0 ZCR and no spectral oscillation
+    let mut zero_crossings = 0usize;
+    for w in slice.windows(2) {
+        if (w[0] >= 0.0 && w[1] < 0.0) || (w[0] < 0.0 && w[1] >= 0.0) {
+            zero_crossings += 1;
+        }
+    }
+    let zcr_hz = (zero_crossings as f32 * sr) / (2.0 * slice.len() as f32);
+
+    let vocal_freqs = [300.0_f32, 550.0, 900.0, 1400.0, 2100.0, 3000.0];
+    let noise_freqs = [60.0_f32, 120.0, 4800.0, 5800.0, 6500.0, 7200.0];
+
+    let vocal_e: f32 = vocal_freqs.iter().map(|&f| goertzel_power(slice, sr, f)).sum();
+    let noise_e: f32 = noise_freqs.iter().map(|&f| goertzel_power(slice, sr, f)).sum();
+    let total = vocal_e + noise_e;
+    if total <= 1e-8 {
+        // Pure DC/flat test vectors or ultra-low amplitude
+        return 0.5;
+    }
+
+    let ratio = (vocal_e / total).clamp(0.0, 1.0);
+    // Extreme ZCR (> 4400 Hz) indicates metallic hiss / white noise clicks, never voiced speech
+    let zcr_penalty = if zcr_hz > 4400.0 { 0.10 } else { 1.0 };
+    (ratio * zcr_penalty).clamp(0.0, 1.0)
+}
+
 /// Digital silence pre-filter (< -54 dBFS) so silent buffers never waste CPU on Whisper.
 fn has_real_signal(samples: &[f32]) -> bool {
     if samples.is_empty() {
@@ -410,14 +488,17 @@ mod tests {
     fn vad_enforces_hard_cap_under_continuous_loud_signal() {
         let listening = AtomicBool::new(true);
         let tts = AtomicBool::new(false);
+        let barge_in = AtomicBool::new(false);
         let level = AtomicU32::new(0);
         let (tx, rx) = mpsc::channel();
         let mut speech_buf = Vec::new();
         let mut pre_roll = VecDeque::new();
         let mut vad = VadState::new();
 
-        // Feed > 16s worth of continuous loud chunks (16kHz, 1600 samples = 100ms per chunk)
-        let chunk = vec![0.35_f32; 1600];
+        // Feed > 16s worth of continuous vocal-band chunks (16kHz, 1600 samples = 100ms per chunk)
+        let chunk: Vec<f32> = (0..1600)
+            .map(|i| 0.35_f32 * (2.0 * std::f32::consts::PI * 550.0 * i as f32 / 16_000.0).sin())
+            .collect();
         for _ in 0..170 {
             process_samples(
                 &chunk,
@@ -425,6 +506,7 @@ mod tests {
                 16_000,
                 &listening,
                 &tts,
+                &barge_in,
                 &level,
                 &tx,
                 &mut speech_buf,
@@ -437,5 +519,78 @@ mod tests {
         // Must have finalized at least once and bounded `speech_buf` instead of growing forever
         assert!(rx.try_recv().is_ok());
         assert!(speech_buf.len() < 16_000 * 16);
+    }
+
+    #[test]
+    fn spectral_vad_separates_human_formants_from_hum_and_hiss() {
+        let sr = 16_000u32;
+        let make_tone = |hz: f32| -> Vec<f32> {
+            (0..512)
+                .map(|i| 0.3 * (2.0 * std::f32::consts::PI * hz * i as f32 / sr as f32).sin())
+                .collect()
+        };
+        let speech_like: Vec<f32> = (0..512)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.22 * (2.0 * std::f32::consts::PI * 550.0 * t).sin()
+                    + 0.18 * (2.0 * std::f32::consts::PI * 1400.0 * t).sin()
+            })
+            .collect();
+        let ac_hum = make_tone(60.0);
+        let high_hiss = make_tone(6500.0);
+
+        assert!(speech_band_score(&speech_like, sr) > 0.70);
+        assert!(speech_band_score(&ac_hum, sr) < 0.20);
+        assert!(speech_band_score(&high_hiss, sr) < 0.20);
+    }
+
+    #[test]
+    fn barge_in_headset_flag_controls_mic_gating_during_tts() {
+        let listening = AtomicBool::new(true);
+        let tts = AtomicBool::new(true);
+        let barge_in = AtomicBool::new(false);
+        let level = AtomicU32::new(0);
+        let (tx, _rx) = mpsc::channel();
+        let mut speech_buf = Vec::new();
+        let mut pre_roll = VecDeque::new();
+        let mut vad = VadState::new();
+        let vocal: Vec<f32> = (0..512)
+            .map(|i| 0.4 * (2.0 * std::f32::consts::PI * 900.0 * i as f32 / 16_000.0).sin())
+            .collect();
+
+        // Default anti-eco blocks mic during TTS
+        process_samples(
+            &vocal,
+            1,
+            16_000,
+            &listening,
+            &tts,
+            &barge_in,
+            &level,
+            &tx,
+            &mut speech_buf,
+            &mut pre_roll,
+            1600,
+            &mut vad,
+        );
+        assert!(!vad.is_speaking);
+
+        // Enabling headset barge-in allows strong vocal signal to open utterance during TTS
+        barge_in.store(true, Ordering::Relaxed);
+        process_samples(
+            &vocal,
+            1,
+            16_000,
+            &listening,
+            &tts,
+            &barge_in,
+            &level,
+            &tx,
+            &mut speech_buf,
+            &mut pre_roll,
+            1600,
+            &mut vad,
+        );
+        assert!(vad.is_speaking);
     }
 }

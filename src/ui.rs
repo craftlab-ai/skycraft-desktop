@@ -1,10 +1,14 @@
-use crate::agent::{self, AgentEvent};
+use crate::agent::{self, AgentEvent, AgentOptions, SteeringQueue};
+use crate::capture::{self, ScreenRingBuffer};
 use crate::cursor_overlay;
 use crate::providers::{
     self, ProviderKind,
     antigravity::{self, AgyModel},
+    ollama,
 };
 use crate::safety::SafetyGuard;
+use crate::screen_overlay;
+use crate::tray::{self, SystemTray, TrayCommand};
 use crate::voice::{
     mic::{MicListener, MicUtterance},
     speaker::{self, VoiceProfile, VoiceSpeaker},
@@ -24,7 +28,8 @@ use tokio::runtime::Runtime;
 use tokio::sync::oneshot;
 
 const ORB_WINDOW_SIZE: [f32; 2] = [190.0, 155.0];
-const MENU_WINDOW_SIZE: [f32; 2] = [395.0, 455.0];
+const TEXT_BAR_WINDOW_SIZE: [f32; 2] = [385.0, 212.0];
+const MENU_WINDOW_SIZE: [f32; 2] = [420.0, 565.0];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OrbState {
@@ -42,7 +47,7 @@ pub struct SkycraftOrbApp {
     rt: Arc<Runtime>,
     guard: SafetyGuard,
     provider: ProviderKind,
-    provider_status: [(ProviderKind, bool); 4],
+    provider_status: [(ProviderKind, bool); 5],
     agy_auth_status: String,
     orb_state: OrbState,
     caption: String,
@@ -54,17 +59,31 @@ pub struct SkycraftOrbApp {
     active_run_id: u64,
     listening_enabled: Arc<AtomicBool>,
     tts_speaking: Arc<AtomicBool>,
+    barge_in_headset: Arc<AtomicBool>,
     agent_acting: Arc<AtomicBool>,
     mic_level_bits: Arc<AtomicU32>,
     smooth_level: f32,
     tts_enabled: Arc<AtomicBool>,
+    som_auto_enabled: bool,
+    streaming_actions: bool,
+    ring_enabled: Arc<AtomicBool>,
+    ring_shutdown: Arc<AtomicBool>,
+    ring_buffer: Arc<ScreenRingBuffer>,
+    steering_queue: SteeringQueue,
     speaker: VoiceSpeaker,
     _mic_listener: Option<MicListener>,
     _hotkey_manager: Option<GlobalHotKeyManager>,
     toggle_hotkey_id: Option<u32>,
     kill_hotkey_id: Option<u32>,
     abort_hotkey_id: Option<u32>,
+    text_bar_hotkey_id: Option<u32>,
+    tray: SystemTray,
+    orb_visible: bool,
+    autostart_enabled: bool,
     menu_open: bool,
+    text_bar_open: bool,
+    text_input: String,
+    focus_text_input: bool,
     model_ready: bool,
     user_muted: bool,
     error_since: Option<Instant>,
@@ -74,6 +93,7 @@ pub struct SkycraftOrbApp {
 }
 
 impl SkycraftOrbApp {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         egui_ctx: egui::Context,
         rt: Arc<Runtime>,
@@ -82,38 +102,36 @@ impl SkycraftOrbApp {
         toggle_hotkey_id: Option<u32>,
         kill_hotkey_id: Option<u32>,
         abort_hotkey_id: Option<u32>,
+        text_bar_hotkey_id: Option<u32>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<(u64, AgentEvent)>();
         let listening_enabled = Arc::new(AtomicBool::new(false));
         let tts_speaking = Arc::new(AtomicBool::new(false));
+        let barge_in_headset = Arc::new(AtomicBool::new(false));
         let agent_acting = Arc::new(AtomicBool::new(false));
         let mic_level_bits = Arc::new(AtomicU32::new(0.0_f32.to_bits()));
         let tts_enabled = Arc::new(AtomicBool::new(true));
+        let ring_enabled = Arc::new(AtomicBool::new(true));
+        let ring_shutdown = Arc::new(AtomicBool::new(false));
         let speaker = VoiceSpeaker::new(tts_enabled.clone(), tts_speaking.clone());
 
         // Install Win32 EVENT_TAG human-interrupt hooks (touching mouse/keyboard aborts agent!)
         win_hooks::start_human_interrupt_hooks(agent_acting.clone(), guard.clone());
-        // Prepare click-through Skycraft cursor overlay (excluded from screenshots)
+        // Prepare click-through Skycraft cursor overlay & Guide Mode screen annotations (excluded from screenshots)
         cursor_overlay::ensure_started();
+        screen_overlay::ensure_started();
+        // Start native Win32 System Tray icon
+        let tray = SystemTray::start();
+        let autostart_enabled = tray::is_autostart_enabled();
+        // Start fail-closed change-gated Screen Ring Buffer watcher
+        let ring_buffer = capture::start_change_gated_watcher(
+            guard.clone(),
+            ring_enabled.clone(),
+            ring_shutdown.clone(),
+        );
+        let steering_queue = SteeringQueue::default();
 
-        let provider_status = [
-            (
-                ProviderKind::Antigravity,
-                ProviderKind::Antigravity.detect_binary().is_some(),
-            ),
-            (
-                ProviderKind::Claude,
-                ProviderKind::Claude.detect_binary().is_some(),
-            ),
-            (
-                ProviderKind::Codex,
-                ProviderKind::Codex.detect_binary().is_some(),
-            ),
-            (
-                ProviderKind::Gemini,
-                ProviderKind::Gemini.detect_binary().is_some(),
-            ),
-        ];
+        let provider_status = ProviderKind::ALL.map(|kind| (kind, kind.is_available()));
 
         let provider = provider_status
             .iter()
@@ -148,11 +166,12 @@ impl SkycraftOrbApp {
             });
         }
 
-        // Start continuous microphone listener (WASAPI + anti-echo + EarlyTranscriber)
+        // Start continuous microphone listener (WASAPI + spectral VAD + anti-echo/barge-in + EarlyTranscriber)
         let (utterance_tx, utterance_rx) = mpsc::channel::<MicUtterance>();
         let mic_listener = match MicListener::start(
             listening_enabled.clone(),
             tts_speaking.clone(),
+            barge_in_headset.clone(),
             mic_level_bits.clone(),
             utterance_tx,
         ) {
@@ -259,17 +278,31 @@ impl SkycraftOrbApp {
             active_run_id: 0,
             listening_enabled,
             tts_speaking,
+            barge_in_headset,
             agent_acting,
             mic_level_bits,
             smooth_level: 0.0,
             tts_enabled,
+            som_auto_enabled: true,
+            streaming_actions: true,
+            ring_enabled,
+            ring_shutdown,
+            ring_buffer,
+            steering_queue,
             speaker,
             _mic_listener: mic_listener,
             _hotkey_manager: hotkey_manager,
             toggle_hotkey_id,
             kill_hotkey_id,
             abort_hotkey_id,
+            text_bar_hotkey_id,
+            tray,
+            orb_visible: true,
+            autostart_enabled,
             menu_open: false,
+            text_bar_open: false,
+            text_input: String::new(),
+            focus_text_input: false,
             model_ready: false,
             user_muted: false,
             error_since: None,
@@ -306,7 +339,9 @@ impl SkycraftOrbApp {
         self.speaker.stop();
         self.agent_acting.store(false, Ordering::SeqCst);
         self.guard.trigger_kill();
+        self.steering_queue.clear();
         cursor_overlay::hide();
+        screen_overlay::clear();
         self.confirm_shown_at = None;
         if let Some((_, tx)) = self.pending_confirm.take() {
             let _ = tx.send(false);
@@ -336,8 +371,13 @@ impl SkycraftOrbApp {
         self.active_run_id = self.active_run_id.wrapping_add(1);
         let run_id = self.active_run_id;
         self.last_transcript = goal.clone();
-        self.listening_enabled.store(false, Ordering::SeqCst);
+        // Keep mic armed during execution ONLY when Headset Barge-in / Mid-Task Steering is enabled
+        let keep_mic_for_steering =
+            self.barge_in_headset.load(Ordering::Relaxed) && self.model_ready && !self.user_muted;
+        self.listening_enabled
+            .store(keep_mic_for_steering, Ordering::SeqCst);
         self.agent_acting.store(false, Ordering::SeqCst);
+        self.steering_queue.clear();
         // Fork an isolated generation guard so any older in-flight run stays permanently killed
         let run_guard = self.guard.start_new_run();
         self.orb_state = OrbState::Thinking;
@@ -346,15 +386,71 @@ impl SkycraftOrbApp {
         let provider = self.provider;
         let memory = self.conversation_memory.clone();
         let acting = self.agent_acting.clone();
+        let options = AgentOptions {
+            som_auto_enabled: self.som_auto_enabled,
+            streaming_actions: self.streaming_actions,
+            ring_buffer: if self.ring_enabled.load(Ordering::Relaxed) {
+                Some(self.ring_buffer.clone())
+            } else {
+                None
+            },
+            steering: self.steering_queue.clone(),
+        };
         let tx = self.tx.clone();
         let egui_ctx = ctx.clone();
 
         self.rt.spawn(async move {
             agent::run_goal(
-                run_id, goal, provider, 12, memory, run_guard, acting, tx, egui_ctx,
+                run_id, goal, provider, 12, memory, run_guard, acting, options, tx, egui_ctx,
             )
             .await;
         });
+    }
+
+    fn sync_window_size(&self, ctx: &egui::Context) {
+        let target = if self.menu_open {
+            MENU_WINDOW_SIZE
+        } else if self.text_bar_open {
+            TEXT_BAR_WINDOW_SIZE
+        } else {
+            ORB_WINDOW_SIZE
+        };
+        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(target)));
+    }
+
+    fn set_text_bar_open(&mut self, open: bool, ctx: &egui::Context) {
+        if open && !self.orb_visible {
+            self.orb_visible = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+        }
+        self.text_bar_open = open;
+        if open {
+            self.menu_open = false;
+            self.focus_text_input = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        self.sync_window_size(ctx);
+    }
+
+    fn submit_text_command(&mut self, ctx: &egui::Context) {
+        let cmd = self.text_input.trim().to_string();
+        if cmd.is_empty() {
+            return;
+        }
+        self.text_input.clear();
+        self.set_text_bar_open(false, ctx);
+
+        if agent::is_barge_in_stop_word(&cmd) {
+            self.abort_everything("Interrompido pela barra de comando.");
+            return;
+        }
+        if self.is_agent_busy() {
+            self.steering_queue.push(cmd.clone());
+            self.push_log(format!("[Steering texto] \"{cmd}\""));
+            return;
+        }
+        self.push_log(format!("Texto: \"{cmd}\""));
+        self.trigger_voice_goal(cmd, ctx);
     }
 
     fn toggle_orb_click(&mut self) {
@@ -393,25 +489,10 @@ impl SkycraftOrbApp {
             return;
         }
         if open {
-            // Re-scan installed CLIs dynamically whenever the user opens the menu
-            self.provider_status = [
-                (
-                    ProviderKind::Antigravity,
-                    ProviderKind::Antigravity.detect_binary().is_some(),
-                ),
-                (
-                    ProviderKind::Claude,
-                    ProviderKind::Claude.detect_binary().is_some(),
-                ),
-                (
-                    ProviderKind::Codex,
-                    ProviderKind::Codex.detect_binary().is_some(),
-                ),
-                (
-                    ProviderKind::Gemini,
-                    ProviderKind::Gemini.detect_binary().is_some(),
-                ),
-            ];
+            self.text_bar_open = false;
+            self.autostart_enabled = tray::is_autostart_enabled();
+            // Re-scan installed CLIs & local Ollama dynamically whenever the user opens the menu
+            self.provider_status = ProviderKind::ALL.map(|kind| (kind, kind.is_available()));
             // Re-check real Antigravity login/quota status whenever the menu opens
             if let Some(agy_bin) = ProviderKind::Antigravity.detect_binary() {
                 let tx_auth = self.tx.clone();
@@ -424,12 +505,7 @@ impl SkycraftOrbApp {
             }
         }
         self.menu_open = open;
-        let target = if open {
-            MENU_WINDOW_SIZE
-        } else {
-            ORB_WINDOW_SIZE
-        };
-        ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(Vec2::from(target)));
+        self.sync_window_size(ctx);
     }
 
     fn poll_events(&mut self, ctx: &egui::Context) {
@@ -461,7 +537,29 @@ impl SkycraftOrbApp {
                     }
                 }
                 AgentEvent::VoiceTranscript(text) => {
-                    if self.is_agent_busy() || self.user_muted {
+                    if self.user_muted {
+                        continue;
+                    }
+                    // Voice Barge-in during TTS playback
+                    if self.tts_speaking.load(Ordering::Relaxed)
+                        && self.barge_in_headset.load(Ordering::Relaxed)
+                    {
+                        self.speaker.stop();
+                        if agent::is_barge_in_stop_word(&text) {
+                            self.abort_everything("Voz interrompida por barge-in.");
+                            continue;
+                        }
+                    }
+                    // Mid-Task Steering when agent is actively running
+                    if self.is_agent_busy() {
+                        if self.barge_in_headset.load(Ordering::Relaxed) {
+                            if agent::is_barge_in_stop_word(&text) {
+                                self.abort_everything("Tarefa interrompida por voz (barge-in).");
+                            } else {
+                                self.steering_queue.push(text.clone());
+                                self.push_log(format!("[Steering voz] \"{text}\""));
+                            }
+                        }
                         continue;
                     }
                     self.push_log(format!("Você disse: \"{text}\""));
@@ -533,19 +631,62 @@ impl SkycraftOrbApp {
                 self.abort_everything("Abortado pelo atalho de emergência!");
             } else if Some(hk.id) == self.toggle_hotkey_id {
                 self.toggle_orb_click();
+            } else if Some(hk.id) == self.text_bar_hotkey_id {
+                self.set_text_bar_open(!self.text_bar_open, ctx);
             }
         }
 
-        // Double-Esc when orb window has focus immediately aborts TTS + actions
+        // Poll native Win32 System Tray commands
+        while let Some(cmd) = self.tray.try_recv() {
+            match cmd {
+                TrayCommand::ToggleVisible => {
+                    self.orb_visible = !self.orb_visible;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(self.orb_visible));
+                    if self.orb_visible {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                    }
+                }
+                TrayCommand::ToggleMute => {
+                    if self.model_ready {
+                        self.user_muted = !self.user_muted;
+                        self.set_listening_state();
+                    }
+                }
+                TrayCommand::OpenTextBar => {
+                    self.set_text_bar_open(true, ctx);
+                }
+                TrayCommand::ClearAnnotations => {
+                    screen_overlay::clear();
+                    self.push_log("Anotações da tela limpas.");
+                }
+                TrayCommand::AutoStartChanged(enabled) => {
+                    self.autostart_enabled = enabled;
+                    self.push_log(if enabled {
+                        "Iniciar com o Windows ativado."
+                    } else {
+                        "Iniciar com o Windows desativado."
+                    });
+                }
+                TrayCommand::Quit => {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+            }
+        }
+
+        // Esc closes Quick Command Bar first; double-Esc aborts TTS + actions immediately
         if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
-            let now = Instant::now();
-            if let Some(prev) = self.last_esc_press
-                && now.duration_since(prev) <= Duration::from_millis(600)
-            {
-                self.last_esc_press = None;
-                self.abort_everything("Abortado por duplo Esc!");
+            if self.text_bar_open {
+                self.set_text_bar_open(false, ctx);
             } else {
-                self.last_esc_press = Some(now);
+                let now = Instant::now();
+                if let Some(prev) = self.last_esc_press
+                    && now.duration_since(prev) <= Duration::from_millis(600)
+                {
+                    self.last_esc_press = None;
+                    self.abort_everything("Abortado por duplo Esc!");
+                } else {
+                    self.last_esc_press = Some(now);
+                }
             }
         }
     }
@@ -562,6 +703,9 @@ impl SkycraftOrbApp {
         }
         if response.secondary_clicked() {
             self.set_menu_open(!self.menu_open, ctx);
+        }
+        if response.middle_clicked() {
+            self.set_text_bar_open(!self.text_bar_open, ctx);
         }
 
         let painter = ui.painter();
@@ -723,6 +867,40 @@ impl SkycraftOrbApp {
         );
     }
 
+    fn draw_text_bar(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        egui::Frame::NONE
+            .fill(Color32::from_rgba_unmultiplied(15, 19, 28, 244))
+            .stroke(Stroke::new(1.2_f32, Color32::from_rgb(64, 145, 220)))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    let hint = if self.is_agent_busy() {
+                        "Redirecionar tarefa ao vivo (Enter)..."
+                    } else {
+                        "Digite um comando e aperte Enter..."
+                    };
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.text_input)
+                            .desired_width(255.0)
+                            .hint_text(hint),
+                    );
+                    if self.focus_text_input {
+                        resp.request_focus();
+                        self.focus_text_input = false;
+                    }
+                    let enter_pressed =
+                        resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if ui.button(RichText::new("Enviar").size(11.0)).clicked() || enter_pressed {
+                        self.submit_text_command(ctx);
+                    }
+                    if ui.button(RichText::new("X").size(10.5)).clicked() {
+                        self.set_text_bar_open(false, ctx);
+                    }
+                });
+            });
+    }
+
     fn draw_drawer(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         egui::Frame::NONE
             .fill(Color32::from_rgba_unmultiplied(16, 19, 27, 245))
@@ -746,6 +924,19 @@ impl SkycraftOrbApp {
                         }
                         if ui.button(RichText::new("Só Bolinha").size(11.0)).clicked() {
                             self.set_menu_open(false, ctx);
+                        }
+                        if ui
+                            .button(RichText::new("Digitar").size(11.0))
+                            .on_hover_text("Abre a Barra de Comando por texto (Alt+Shift+Space)")
+                            .clicked()
+                        {
+                            self.set_text_bar_open(true, ctx);
+                        }
+                        if screen_overlay::active_count() > 0
+                            && ui.button(RichText::new("Limpar Guia").size(10.5)).clicked()
+                        {
+                            screen_overlay::clear();
+                            self.push_log("Anotações do Modo Guia limpas.");
                         }
                     });
                 });
@@ -845,8 +1036,95 @@ impl SkycraftOrbApp {
                             }
                         }
                     });
+                    ui.horizontal_wrapped(|ui| {
+                        let mut dual = antigravity::dual_routing_enabled();
+                        if ui
+                            .checkbox(
+                                &mut dual,
+                                RichText::new("Modelo Duplo (Rápido + Planner)").size(10.5),
+                            )
+                            .on_hover_text(
+                                "Conversa usa Hydrogen Low; tarefas visuais escalam para Hydrogen Med / Neon Med",
+                            )
+                            .changed()
+                        {
+                            antigravity::set_dual_routing_enabled(dual);
+                            self.push_log(if dual {
+                                "Roteamento Duplo ativado (Fast + Planner)."
+                            } else {
+                                "Roteamento Duplo desativado (modelo manual fixo)."
+                            });
+                        }
+                    });
                     ui.add_space(4.0);
                 }
+
+                if self.provider == ProviderKind::LocalOllama {
+                    let cfg = ollama::current_config();
+                    ui.label(
+                        RichText::new(format!("Local: {} ({})", cfg.model, cfg.base_url))
+                            .size(10.0)
+                            .color(Color32::from_rgb(135, 220, 175)),
+                    );
+                    ui.add_space(4.0);
+                }
+
+                // Sky / Freefall parity toggles
+                ui.horizontal_wrapped(|ui| {
+                    let mut barge = self.barge_in_headset.load(Ordering::Relaxed);
+                    if ui
+                        .checkbox(&mut barge, RichText::new("Barge-in (Fone)").size(10.5))
+                        .on_hover_text(
+                            "Mantém microfone ativo com fone para interromper ('para') ou redirecionar tarefas ao vivo",
+                        )
+                        .changed()
+                    {
+                        self.barge_in_headset.store(barge, Ordering::Relaxed);
+                        self.push_log(if barge {
+                            "Modo Barge-in / Mid-Task Steering ativado (use fone)."
+                        } else {
+                            "Modo anti-eco padrão restaurado."
+                        });
+                    }
+
+                    ui.checkbox(&mut self.som_auto_enabled, RichText::new("Set-of-Marks").size(10.5))
+                        .on_hover_text("Desenha badges numéricos [1]..[N] no frame em apps Web/Electron");
+
+                    ui.checkbox(&mut self.streaming_actions, RichText::new("Stream Ações").size(10.5))
+                        .on_hover_text("Executa ações seguras conforme chegam no stream");
+
+                    let mut ring_on = self.ring_enabled.load(Ordering::Relaxed);
+                    if ui
+                        .checkbox(&mut ring_on, RichText::new("Ring Buffer").size(10.5))
+                        .on_hover_text("Captura incremental fail-closed de mudanças recentes em memória")
+                        .changed()
+                    {
+                        self.ring_enabled.store(ring_on, Ordering::Relaxed);
+                        if !ring_on {
+                            self.ring_buffer.clear();
+                        }
+                    }
+
+                    let mut auto_start = self.autostart_enabled;
+                    if ui
+                        .checkbox(&mut auto_start, RichText::new("Auto-Start").size(10.5))
+                        .on_hover_text("Iniciar o Skycraft automaticamente com o Windows")
+                        .changed()
+                    {
+                        match tray::set_autostart_enabled(auto_start) {
+                            Ok(()) => {
+                                self.autostart_enabled = auto_start;
+                                self.push_log(if auto_start {
+                                    "Auto-Start do Windows ativado."
+                                } else {
+                                    "Auto-Start do Windows desativado."
+                                });
+                            }
+                            Err(e) => self.push_log(format!("Erro Auto-Start: {e}")),
+                        }
+                    }
+                });
+                ui.add_space(4.0);
 
                 // Natural Portuguese Neural Voice selector
                 ui.horizontal(|ui| {
@@ -915,7 +1193,7 @@ impl SkycraftOrbApp {
 
                 ui.add_space(4.0);
                 ui.label(
-                    RichText::new("Clique: Pausar/Confirmar  •  Botão direito: Menu  •  Alt+Esc / Esc 2x: Parar")
+                    RichText::new("Clique: Pausar/Confirmar • Dir: Menu • Alt+Shift+Space: Texto • Alt+Esc / Esc 2x: Parar")
                         .size(9.5)
                         .color(Color32::from_rgb(125, 132, 148)),
                 );
@@ -932,8 +1210,12 @@ impl eframe::App for SkycraftOrbApp {
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.speaker.stop();
         self.agent_acting.store(false, Ordering::SeqCst);
+        self.ring_shutdown.store(true, Ordering::SeqCst);
+        self.ring_buffer.clear();
         self.guard.trigger_kill();
         cursor_overlay::hide();
+        screen_overlay::clear();
+        self.tray.shutdown();
         let tmp = std::env::temp_dir();
         let _ = std::fs::remove_file(tmp.join("skycraft_frame.jpg"));
         let _ = std::fs::remove_file(speaker::temp_mp3_path());
@@ -952,6 +1234,10 @@ impl eframe::App for SkycraftOrbApp {
             .show(ctx, |ui| {
                 ui.vertical_centered(|ui| {
                     self.draw_orb(ui, ctx);
+                    if self.text_bar_open && !self.menu_open {
+                        ui.add_space(4.0);
+                        self.draw_text_bar(ui, ctx);
+                    }
                     if self.menu_open {
                         ui.add_space(4.0);
                         self.draw_drawer(ui, ctx);
