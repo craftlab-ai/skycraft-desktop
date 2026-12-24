@@ -403,13 +403,11 @@ pub fn execute_action(
             let pasted = if use_clipboard {
                 match win_hooks::swap_clipboard_unicode(text) {
                     Ok(prev_clip) => {
-                        let paste_ok = (|| -> Result<()> {
-                            enigo.key(Key::Control, Direction::Press)?;
-                            enigo.key(Key::Unicode('v'), Direction::Click)?;
-                            std::thread::sleep(Duration::from_millis(35));
-                            enigo.key(Key::Control, Direction::Release)?;
-                            Ok(())
-                        })();
+                        let paste_ok = press_and_release_keys(
+                            &mut enigo,
+                            &[Key::Control, Key::Unicode('v')],
+                            Duration::from_millis(35),
+                        );
                         std::thread::sleep(Duration::from_millis(70));
                         win_hooks::restore_clipboard_unicode(prev_clip);
                         paste_ok.is_ok()
@@ -441,13 +439,7 @@ pub fn execute_action(
             }
             let parsed = parse_hotkey_list(keys)?;
             let mut enigo = new_tagged_enigo()?;
-            for k in &parsed {
-                enigo.key(*k, Direction::Press)?;
-            }
-            std::thread::sleep(Duration::from_millis(40));
-            for k in parsed.iter().rev() {
-                enigo.key(*k, Direction::Release)?;
-            }
+            press_and_release_keys(&mut enigo, &parsed, Duration::from_millis(40))?;
             Ok(format!("Atalho: {}", keys.join("+")))
         }
         DesktopAction::Scroll { delta } => {
@@ -581,6 +573,40 @@ pub fn execute_action(
         DesktopAction::Reply { message } => Ok(format!("Resposta: {message}")),
         DesktopAction::Done { message } => Ok(format!("Concluído: {message}")),
     }
+}
+
+/// Presses keys in order and ALWAYS releases every pressed key in reverse order (even if a
+/// mid-sequence `enigo.key()` call returns `Err`), preventing stuck Ctrl/Alt/Shift modifiers.
+fn press_and_release_keys(enigo: &mut Enigo, keys: &[Key], hold: Duration) -> Result<()> {
+    let mut pressed = Vec::with_capacity(keys.len());
+    let mut press_err = None;
+    for &k in keys {
+        match enigo.key(k, Direction::Press) {
+            Ok(()) => pressed.push(k),
+            Err(e) => {
+                press_err = Some(e);
+                break;
+            }
+        }
+    }
+    if press_err.is_none() && !pressed.is_empty() {
+        std::thread::sleep(hold);
+    }
+    let mut release_err = None;
+    for &k in pressed.iter().rev() {
+        if let Err(e) = enigo.key(k, Direction::Release)
+            && release_err.is_none()
+        {
+            release_err = Some(e);
+        }
+    }
+    if let Some(e) = press_err {
+        return Err(anyhow!("Falha ao pressionar tecla de atalho: {e:?}"));
+    }
+    if let Some(e) = release_err {
+        return Err(anyhow!("Falha ao soltar tecla de atalho: {e:?}"));
+    }
+    Ok(())
 }
 
 fn parse_hotkey_list(keys: &[String]) -> Result<Vec<Key>> {

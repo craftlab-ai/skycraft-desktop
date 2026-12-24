@@ -679,10 +679,14 @@ impl StreamingActionExtractor {
         if self.halted_for_confirmation {
             return Vec::new();
         }
-        // If model flagged needs_confirmation=true anywhere before actions, halt incremental dispatch
+        // Never stream actions unless `"needs_confirmation":false` was already declared before
+        // `"actions"` — guarantees a late `"needs_confirmation":true` can never be bypassed!
         let compact_check = self.buffer.replace([' ', '\n', '\r', '\t'], "");
         if compact_check.contains("\"needs_confirmation\":true") {
             self.halted_for_confirmation = true;
+            return Vec::new();
+        }
+        if !compact_check.contains("\"needs_confirmation\":false") {
             return Vec::new();
         }
         if self.detected_coord_space.is_none() {
@@ -696,14 +700,10 @@ impl StreamingActionExtractor {
         }
 
         if self.actions_array_start.is_none()
-            && let Some(pos) = self.buffer.find("\"actions\"")
+            && let Some(abs) = find_top_level_actions_array_start(&self.buffer)
         {
-            let after = &self.buffer[pos + 9..];
-            if let Some(bracket_rel) = after.find('[') {
-                let abs = pos + 9 + bracket_rel + 1;
-                self.actions_array_start = Some(abs);
-                self.scan_cursor = abs;
-            }
+            self.actions_array_start = Some(abs);
+            self.scan_cursor = abs;
         }
 
         let Some(_) = self.actions_array_start else {
@@ -773,6 +773,63 @@ impl StreamingActionExtractor {
 
         emitted
     }
+}
+
+/// Locates the byte index immediately after `[` of the real top-level `"actions": [` key
+/// inside a streamed JSON object, ignoring mentions of `"actions"` inside string values like `thought`.
+fn find_top_level_actions_array_start(buf: &str) -> Option<usize> {
+    let bytes = buf.as_bytes();
+    let mut depth = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'{' => {
+                depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            b'"' => {
+                let str_start = i;
+                i += 1;
+                let mut escaped = false;
+                while i < bytes.len() {
+                    if escaped {
+                        escaped = false;
+                    } else if bytes[i] == b'\\' {
+                        escaped = true;
+                    } else if bytes[i] == b'"' {
+                        break;
+                    }
+                    i += 1;
+                }
+                if i >= bytes.len() {
+                    return None;
+                }
+                let str_end = i;
+                i += 1; // step past closing quote
+                if depth == 1 && &buf[str_start + 1..str_end] == "actions" {
+                    let mut k = i;
+                    while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                        k += 1;
+                    }
+                    if k < bytes.len() && bytes[k] == b':' {
+                        k += 1;
+                        while k < bytes.len() && bytes[k].is_ascii_whitespace() {
+                            k += 1;
+                        }
+                        if k < bytes.len() && bytes[k] == b'[' {
+                            return Some(k + 1);
+                        }
+                    }
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// Extracts and deserializes `AgentDecision` even if the model wraps it in markdown fences
@@ -906,5 +963,20 @@ mod tests {
         )
         .expect("should parse coord_space");
         assert_eq!(parsed.coord_space, CoordSpace::Norm1000);
+    }
+
+    #[test]
+    fn streaming_action_extractor_ignores_actions_word_in_thought_and_waits_for_confirmation_flag() {
+        // Late `needs_confirmation: true` after `actions` MUST NOT dispatch early!
+        let mut ext_late = StreamingActionExtractor::new();
+        let late = r#"{"thought":"vou clicar","actions":[{"type":"click","x":10,"y":20}],"needs_confirmation":true}"#;
+        assert!(ext_late.push_chunk(late).is_empty());
+
+        // Mentioning `"actions"` inside `thought` string must not confuse top-level array finder
+        let mut ext_thought = StreamingActionExtractor::new();
+        let tricky = r#"{"thought":"devolvendo campo \"actions\" [teste]","needs_confirmation":false,"actions":[{"type":"wait","ms":250}]}"#;
+        let out = ext_thought.push_chunk(tricky);
+        assert_eq!(out.len(), 1);
+        assert!(matches!(out[0], DesktopAction::Wait { ms: 250 }));
     }
 }
