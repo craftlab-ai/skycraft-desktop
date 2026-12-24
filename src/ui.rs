@@ -1,4 +1,5 @@
 use crate::agent::{self, AgentEvent};
+use crate::cursor_overlay;
 use crate::providers::{
     self, ProviderKind,
     antigravity::{self, AgyModel},
@@ -6,13 +7,13 @@ use crate::providers::{
 use crate::safety::SafetyGuard;
 use crate::voice::{
     mic::{MicListener, MicUtterance},
-    speaker::{VoiceProfile, VoiceSpeaker},
+    speaker::{self, VoiceProfile, VoiceSpeaker},
     whisper::LocalWhisper,
 };
 use crate::win_hooks;
 use chrono::Local;
 use eframe::egui::{self, Color32, CornerRadius, Pos2, Rect, RichText, Sense, Stroke, Vec2};
-use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager};
+use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, AtomicU32, Ordering},
@@ -92,6 +93,8 @@ impl SkycraftOrbApp {
 
         // Install Win32 EVENT_TAG human-interrupt hooks (touching mouse/keyboard aborts agent!)
         win_hooks::start_human_interrupt_hooks(agent_acting.clone(), guard.clone());
+        // Prepare click-through Skycraft cursor overlay (excluded from screenshots)
+        cursor_overlay::ensure_started();
 
         let provider_status = [
             (
@@ -118,11 +121,15 @@ impl SkycraftOrbApp {
             .map(|(p, _)| *p)
             .unwrap_or(ProviderKind::Antigravity);
 
+        // Initialize local Windows app index (Start Menu, Desktop, Registry, UWP Store) in background
+        crate::app_index::init_background();
+
         let mut logs = Vec::new();
         logs.push(format!(
-            "[{}] Skycraft Orb iniciado ({})",
+            "[{}] Skycraft Orb iniciado ({}) | Índice local: {} apps",
             Local::now().format("%H:%M:%S"),
-            provider.label()
+            provider.label(),
+            crate::app_index::indexed_app_count()
         ));
 
         // Pre-warm Antigravity (`agy.exe`) and check real subscription status (`agy usage`)
@@ -194,13 +201,20 @@ impl SkycraftOrbApp {
                             }
                             MicUtterance::Final(pcm_16k) => {
                                 cached_early = None;
+                                if !listening_voice.load(Ordering::Relaxed) {
+                                    continue;
+                                }
                                 let _ = tx_voice.send((0, AgentEvent::VoiceTranscribing));
                                 ctx_voice.request_repaint();
 
                                 match whisper.transcribe_pt(&pcm_16k) {
                                     Ok(text) if !text.is_empty() => {
-                                        let _ =
-                                            tx_voice.send((0, AgentEvent::VoiceTranscript(text)));
+                                        if listening_voice.load(Ordering::Relaxed) {
+                                            let _ = tx_voice
+                                                .send((0, AgentEvent::VoiceTranscript(text)));
+                                        } else {
+                                            let _ = tx_voice.send((0, AgentEvent::VoiceReady));
+                                        }
                                         ctx_voice.request_repaint();
                                     }
                                     Ok(_) => {
@@ -273,20 +287,26 @@ impl SkycraftOrbApp {
         }
     }
 
-    fn is_busy(&self) -> bool {
+    /// True only while an agent run is actively thinking, acting, or awaiting confirmation.
+    /// Does NOT include `OrbState::Transcribing` so Whisper's `VoiceTranscript` / `VoiceReady`
+    /// events are never discarded.
+    fn is_agent_busy(&self) -> bool {
         matches!(
             self.orb_state,
-            OrbState::Transcribing
-                | OrbState::Thinking
-                | OrbState::Acting
-                | OrbState::Confirming
+            OrbState::Thinking | OrbState::Acting | OrbState::Confirming
         )
+    }
+
+    fn is_busy(&self) -> bool {
+        self.orb_state == OrbState::Transcribing || self.is_agent_busy()
     }
 
     fn abort_everything(&mut self, reason: &str) {
         self.active_run_id = self.active_run_id.wrapping_add(1);
         self.speaker.stop();
+        self.agent_acting.store(false, Ordering::SeqCst);
         self.guard.trigger_kill();
+        cursor_overlay::hide();
         self.confirm_shown_at = None;
         if let Some((_, tx)) = self.pending_confirm.take() {
             let _ = tx.send(false);
@@ -317,19 +337,23 @@ impl SkycraftOrbApp {
         let run_id = self.active_run_id;
         self.last_transcript = goal.clone();
         self.listening_enabled.store(false, Ordering::SeqCst);
-        self.guard.reset();
+        self.agent_acting.store(false, Ordering::SeqCst);
+        // Fork an isolated generation guard so any older in-flight run stays permanently killed
+        let run_guard = self.guard.start_new_run();
         self.orb_state = OrbState::Thinking;
         self.caption = "Pensando...".to_string();
 
         let provider = self.provider;
         let memory = self.conversation_memory.clone();
-        let guard = self.guard.clone();
         let acting = self.agent_acting.clone();
         let tx = self.tx.clone();
         let egui_ctx = ctx.clone();
 
         self.rt.spawn(async move {
-            agent::run_goal(run_id, goal, provider, 12, memory, guard, acting, tx, egui_ctx).await;
+            agent::run_goal(
+                run_id, goal, provider, 12, memory, run_guard, acting, tx, egui_ctx,
+            )
+            .await;
         });
     }
 
@@ -422,7 +446,7 @@ impl SkycraftOrbApp {
                 AgentEvent::VoiceReady => {
                     let first_ready = !self.model_ready;
                     self.model_ready = true;
-                    if !self.is_busy() {
+                    if !self.is_agent_busy() {
                         self.set_listening_state();
                     }
                     if first_ready {
@@ -431,13 +455,13 @@ impl SkycraftOrbApp {
                     }
                 }
                 AgentEvent::VoiceTranscribing => {
-                    if !self.is_busy() {
+                    if !self.is_agent_busy() && !self.user_muted {
                         self.orb_state = OrbState::Transcribing;
                         self.caption = "Entendendo...".to_string();
                     }
                 }
                 AgentEvent::VoiceTranscript(text) => {
-                    if self.is_busy() {
+                    if self.is_agent_busy() || self.user_muted {
                         continue;
                     }
                     self.push_log(format!("Você disse: \"{text}\""));
@@ -502,6 +526,9 @@ impl SkycraftOrbApp {
         }
 
         while let Ok(hk) = GlobalHotKeyEvent::receiver().try_recv() {
+            if hk.state != HotKeyState::Pressed {
+                continue;
+            }
             if Some(hk.id) == self.kill_hotkey_id || Some(hk.id) == self.abort_hotkey_id {
                 self.abort_everything("Abortado pelo atalho de emergência!");
             } else if Some(hk.id) == self.toggle_hotkey_id {
@@ -904,9 +931,12 @@ impl eframe::App for SkycraftOrbApp {
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
         self.speaker.stop();
+        self.agent_acting.store(false, Ordering::SeqCst);
         self.guard.trigger_kill();
+        cursor_overlay::hide();
         let tmp = std::env::temp_dir();
         let _ = std::fs::remove_file(tmp.join("skycraft_frame.jpg"));
+        let _ = std::fs::remove_file(speaker::temp_mp3_path());
         let _ = std::fs::remove_file(tmp.join("skycraft_tts.mp3"));
         let _ = std::fs::remove_file(tmp.join("skycraft_codex_out.txt"));
         self.rt.block_on(providers::antigravity::shutdown_session());
