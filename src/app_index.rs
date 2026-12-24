@@ -26,12 +26,14 @@ use windows_sys::Win32::System::Registry::{
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::System::Threading::{
-    OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+    AttachThreadInput, GetCurrentThreadId, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    QueryFullProcessImageNameW,
 };
 #[cfg(target_os = "windows")]
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    BringWindowToTop, EnumWindows, GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId,
-    IsIconic, IsWindowVisible, SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow,
+    ASFW_ANY, AllowSetForegroundWindow, BringWindowToTop, EnumWindows, GetForegroundWindow,
+    GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    SW_RESTORE, SW_SHOW, SetForegroundWindow, ShowWindow, SwitchToThisWindow,
 };
 
 #[cfg(target_os = "windows")]
@@ -658,8 +660,53 @@ fn focus_hwnd(raw_hwnd: isize) -> bool {
         } else {
             ShowWindow(hwnd, SW_SHOW);
         }
+
+        if GetForegroundWindow() == hwnd {
+            return true;
+        }
+
+        // Fast path: try direct activation first
+        let _ = AllowSetForegroundWindow(ASFW_ANY);
         let _ = BringWindowToTop(hwnd);
-        SetForegroundWindow(hwnd) != 0
+        if SetForegroundWindow(hwnd) != 0 && GetForegroundWindow() == hwnd {
+            return true;
+        }
+
+        // Bypass Windows Foreground Lock when Skycraft does not currently hold foreground focus:
+        // temporarily attach our thread's input queue to the current foreground & target threads.
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if !fg.is_null() {
+            GetWindowThreadProcessId(fg, std::ptr::null_mut())
+        } else {
+            0
+        };
+        let target_tid = GetWindowThreadProcessId(hwnd, std::ptr::null_mut());
+
+        let attached_fg = fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, 1) != 0;
+        let attached_target = target_tid != 0
+            && target_tid != cur_tid
+            && target_tid != fg_tid
+            && AttachThreadInput(cur_tid, target_tid, 1) != 0;
+
+        let _ = BringWindowToTop(hwnd);
+        let ok = SetForegroundWindow(hwnd) != 0;
+
+        if attached_target {
+            AttachThreadInput(cur_tid, target_tid, 0);
+        }
+        if attached_fg {
+            AttachThreadInput(cur_tid, fg_tid, 0);
+        }
+
+        if ok && GetForegroundWindow() == hwnd {
+            return true;
+        }
+
+        // Final Win32 fallback: SwitchToThisWindow reliably restores & foregrounds background apps
+        SwitchToThisWindow(hwnd, 1);
+        std::thread::sleep(Duration::from_millis(40));
+        GetForegroundWindow() == hwnd || ok
     }
 }
 

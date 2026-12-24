@@ -252,9 +252,23 @@ impl ScreenRingBuffer {
 }
 
 /// Captures an in-memory masked JPEG + luma grid for the background ring buffer.
-/// Strictly fail-closed: requires UIA inspection to succeed and rejects sensitive windows.
+/// Strictly fail-closed: requires UIA password inspection to succeed and rejects sensitive windows.
+/// Passes `max_elements = 0` so UIA skips interactive control traversal (cutting CPU & COM contention).
 fn capture_masked_ring_frame(guard: &SafetyGuard) -> Option<RingFrame> {
-    let ui_snap = ui_tree::snapshot_active_ui(10).ok()?;
+    // Fast pre-check (< 1ms) before spawning a COM UIA session
+    if let Some(fg) = crate::win_hooks::foreground_window_title()
+        && guard.is_sensitive_window(&fg)
+    {
+        return None;
+    }
+    if crate::win_hooks::visible_window_titles()
+        .iter()
+        .any(|t| guard.is_sensitive_window(t))
+    {
+        return None;
+    }
+
+    let ui_snap = ui_tree::snapshot_active_ui(0).ok()?;
     if guard.is_sensitive_window(&ui_snap.active_window)
         || ui_snap
             .visible_windows
@@ -327,21 +341,25 @@ fn capture_masked_ring_frame(guard: &SafetyGuard) -> Option<RingFrame> {
 }
 
 /// Starts a lightweight background change-gated capture worker feeding a fail-closed `ScreenRingBuffer`.
+/// Automatically pauses when `active` is false (e.g. orb muted / paused) to avoid burning CPU/COM in idle.
 pub fn start_change_gated_watcher(
     guard: SafetyGuard,
     enabled: Arc<AtomicBool>,
+    active: Arc<AtomicBool>,
     shutdown: Arc<AtomicBool>,
 ) -> Arc<ScreenRingBuffer> {
     let ring = Arc::new(ScreenRingBuffer::new(5));
     let ring_bg = ring.clone();
     std::thread::spawn(move || {
         while !shutdown.load(Ordering::Relaxed) {
-            if enabled.load(Ordering::Relaxed)
+            let is_running = enabled.load(Ordering::Relaxed) && active.load(Ordering::Relaxed);
+            if is_running
                 && let Some(frame) = capture_masked_ring_frame(&guard)
             {
                 ring_bg.push_if_changed(frame);
             }
-            for _ in 0..9 {
+            let sleep_ticks = if is_running { 14 } else { 5 };
+            for _ in 0..sleep_ticks {
                 if shutdown.load(Ordering::Relaxed) {
                     return;
                 }

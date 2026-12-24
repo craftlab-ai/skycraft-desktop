@@ -126,10 +126,11 @@ impl SkycraftOrbApp {
         // Start native Win32 System Tray icon
         let tray = SystemTray::start();
         let autostart_enabled = tray::is_autostart_enabled();
-        // Start fail-closed change-gated Screen Ring Buffer watcher
+        // Start fail-closed change-gated Screen Ring Buffer watcher (auto-pauses when orb is muted)
         let ring_buffer = capture::start_change_gated_watcher(
             guard.clone(),
             ring_enabled.clone(),
+            listening_enabled.clone(),
             ring_shutdown.clone(),
         );
         let steering_queue = SteeringQueue::default();
@@ -1319,8 +1320,16 @@ impl eframe::App for SkycraftOrbApp {
             }
         }
         self.poll_events(ctx);
-        // Smooth 60 FPS orb animation
-        ctx.request_repaint_after(Duration::from_millis(16));
+        // 60 FPS smooth animation while active; 10 FPS low-power polling while muted/idle
+        let repaint_ms = if self.orb_state == OrbState::Muted
+            && !self.menu_open
+            && !self.text_bar_open
+        {
+            100
+        } else {
+            16
+        };
+        ctx.request_repaint_after(Duration::from_millis(repaint_ms));
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE)

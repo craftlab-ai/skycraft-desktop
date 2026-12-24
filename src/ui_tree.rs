@@ -67,8 +67,8 @@ pub fn snapshot_active_ui(max_elements: usize) -> Result<UiSnapshot> {
         && let Ok(mut child) = walker.get_first_child(&root)
     {
         let mut scanned_others = 0usize;
-        for _ in 0..16 {
-            if scanned_others >= 6 {
+        for _ in 0..48 {
+            if scanned_others >= 4 {
                 break;
             }
             let name = child.get_name().unwrap_or_default();
@@ -109,10 +109,21 @@ pub fn snapshot_active_ui(max_elements: usize) -> Result<UiSnapshot> {
         }
     }
 
+    // When caller only needs fail-closed privacy & password rects (e.g. background RingBuffer),
+    // skip interactive control collection completely to avoid redundant cross-process COM scans.
+    if max_elements == 0 {
+        return Ok(UiSnapshot {
+            active_window,
+            visible_windows,
+            elements: Vec::new(),
+            password_rects,
+        });
+    }
+
     // 2. Collect interactive elements from the active window using a batched `UICacheRequest`
     //    (single cross-process COM round-trip for Name + ControlType + BoundingRectangle + IsPassword).
     //    For browsers & Electron apps, scan the largest visible `Document` (real webpage content)
-    //    FIRST so browser chrome/tabs never starve page elements or Set-of-Marks badges!
+    //    FIRST, then only scan shallow browser chrome (depth 5) instead of re-traversing the whole DOM!
     let (min_x, min_y, max_x, max_y) = win_hooks::virtual_screen_bounds();
     let fg_proc = win_hooks::foreground_process_name().unwrap_or_default();
     let deep_web = crate::som::is_web_or_electron_window(&active_window, &fg_proc);
@@ -120,9 +131,11 @@ pub fn snapshot_active_ui(max_elements: usize) -> Result<UiSnapshot> {
     let mut elements = Vec::new();
     let mut seen_keys = std::collections::HashSet::<(String, i32, i32)>::new();
 
+    let mut scanned_primary_doc = false;
     if deep_web
         && let Some(doc) = find_primary_document(&automation, &window)
     {
+        scanned_primary_doc = true;
         let page_budget = max_elements.saturating_sub(10).max(max_elements / 2);
         collect_interactive_cached(
             &automation,
@@ -137,16 +150,33 @@ pub fn snapshot_active_ui(max_elements: usize) -> Result<UiSnapshot> {
     }
 
     if elements.len() < max_elements {
-        collect_interactive_cached(
-            &automation,
-            &window,
-            max_elements,
-            (min_x, min_y, max_x, max_y),
-            win_bounds.as_ref(),
-            &mut password_rects,
-            &mut seen_keys,
-            &mut elements,
-        );
+        if scanned_primary_doc {
+            // Shallow browser/Electron chrome only (tabs, address bar, window buttons) — avoids
+            // double-traversing the entire Document subtree a second time!
+            collect_interactive_nodes(
+                &automation,
+                window.clone(),
+                5,
+                180,
+                max_elements,
+                (min_x, min_y, max_x, max_y),
+                win_bounds.as_ref(),
+                &mut password_rects,
+                &mut seen_keys,
+                &mut elements,
+            );
+        } else {
+            collect_interactive_cached(
+                &automation,
+                &window,
+                max_elements,
+                (min_x, min_y, max_x, max_y),
+                win_bounds.as_ref(),
+                &mut password_rects,
+                &mut seen_keys,
+                &mut elements,
+            );
+        }
     }
 
     Ok(UiSnapshot {
@@ -472,40 +502,54 @@ where
     let (window, _) = resolve_target_window(&automation)?;
     let needle = target_name.trim().to_lowercase();
 
-    let search_root = find_primary_document(&automation, &window).unwrap_or(window);
-    let found = automation
-        .create_matcher()
-        .from(search_root)
-        .depth(18)
-        .timeout(900)
-        .find_all()
-        .context("Falha ao buscar controles UIA")?;
+    let mut search_roots: Vec<(uiautomation::UIElement, u32, u64)> = Vec::with_capacity(2);
+    if let Some(doc) = find_primary_document(&automation, &window) {
+        search_roots.push((doc, 18, 700));
+        // Fallback to window chrome (tabs, address bar, minimize/maximize/close) if absent in Document
+        search_roots.push((window, 7, 350));
+    } else {
+        search_roots.push((window, 18, 900));
+    }
 
-    // Pass 1: exact match; Pass 2: partial `contains` fallback (if needle >= 3 chars)
-    let mut partial_candidate = None;
-    for el in found {
-        if el.is_password().unwrap_or(true) {
+    let mut partial_candidate: Option<(uiautomation::UIElement, String)> = None;
+    for (root, depth, timeout_ms) in search_roots {
+        let Ok(found) = automation
+            .create_matcher()
+            .from(root)
+            .depth(depth)
+            .timeout(timeout_ms)
+            .find_all()
+        else {
             continue;
-        }
-        let name = el.get_name().unwrap_or_default();
-        let lower = name.trim().to_lowercase();
-        if lower == needle {
-            if has_invoke_pattern(&el) {
-                if let Some((cx, cy)) = element_center(&el) {
-                    on_target(cx, cy)?;
-                }
-                if let Some(msg) = try_invoke_element(&el, &name)? {
-                    return Ok(msg);
-                }
+        };
+
+        // Pass 1: exact match; Pass 2: partial `contains` fallback (only on invokable elements!)
+        for el in found {
+            if el.is_password().unwrap_or(true) {
+                continue;
             }
-        } else if partial_candidate.is_none() && needle.len() >= 3 && lower.contains(&needle) {
-            partial_candidate = Some((el, name));
+            let name = el.get_name().unwrap_or_default();
+            let lower = name.trim().to_lowercase();
+            if lower == needle {
+                if has_invoke_pattern(&el) {
+                    if let Some((cx, cy)) = element_center(&el) {
+                        on_target(cx, cy)?;
+                    }
+                    if let Some(msg) = try_invoke_element(&el, &name)? {
+                        return Ok(msg);
+                    }
+                }
+            } else if partial_candidate.is_none()
+                && needle.len() >= 3
+                && lower.contains(&needle)
+                && has_invoke_pattern(&el)
+            {
+                partial_candidate = Some((el, name));
+            }
         }
     }
 
-    if let Some((el, name)) = partial_candidate
-        && has_invoke_pattern(&el)
-    {
+    if let Some((el, name)) = partial_candidate {
         if let Some((cx, cy)) = element_center(&el) {
             on_target(cx, cy)?;
         }
@@ -555,39 +599,52 @@ where
     let (window, _) = resolve_target_window(&automation)?;
     let needle = target_name.trim().to_lowercase();
 
-    let search_root = find_primary_document(&automation, &window).unwrap_or(window);
-    let found = automation
-        .create_matcher()
-        .from(search_root)
-        .depth(18)
-        .timeout(900)
-        .find_all()
-        .context("Falha ao buscar campos UIA")?;
+    let mut search_roots: Vec<(uiautomation::UIElement, u32, u64)> = Vec::with_capacity(2);
+    if let Some(doc) = find_primary_document(&automation, &window) {
+        search_roots.push((doc, 18, 700));
+        // Fallback to window chrome (e.g. browser address bar / search bar)
+        search_roots.push((window, 7, 350));
+    } else {
+        search_roots.push((window, 18, 900));
+    }
 
-    let mut partial_candidate = None;
-    for el in found {
-        let name = el.get_name().unwrap_or_default();
-        let lower = name.trim().to_lowercase();
-        if lower == needle {
-            if el.is_password().unwrap_or(true) {
-                return Err(anyhow!(
-                    "Bloqueio de privacidade: recusado preencher campo de senha \"{name}\""
-                ));
-            }
-            if let Ok(val) = el.get_pattern::<UIValuePattern>() {
-                if let Some((cx, cy)) = element_center(&el) {
-                    on_target(cx, cy)?;
+    let mut partial_candidate: Option<(uiautomation::UIElement, String)> = None;
+    for (root, depth, timeout_ms) in search_roots {
+        let Ok(found) = automation
+            .create_matcher()
+            .from(root)
+            .depth(depth)
+            .timeout(timeout_ms)
+            .find_all()
+        else {
+            continue;
+        };
+
+        for el in found {
+            let name = el.get_name().unwrap_or_default();
+            let lower = name.trim().to_lowercase();
+            if lower == needle {
+                if el.is_password().unwrap_or(true) {
+                    return Err(anyhow!(
+                        "Bloqueio de privacidade: recusado preencher campo de senha \"{name}\""
+                    ));
                 }
-                val.set_value(text)
-                    .map_err(|e| anyhow!("ValuePattern falhou em \"{name}\": {e}"))?;
-                return Ok(format!("UIA Value (sem mouse) em \"{name}\""));
+                if let Ok(val) = el.get_pattern::<UIValuePattern>() {
+                    if let Some((cx, cy)) = element_center(&el) {
+                        on_target(cx, cy)?;
+                    }
+                    val.set_value(text)
+                        .map_err(|e| anyhow!("ValuePattern falhou em \"{name}\": {e}"))?;
+                    return Ok(format!("UIA Value (sem mouse) em \"{name}\""));
+                }
+            } else if partial_candidate.is_none()
+                && needle.len() >= 3
+                && lower.contains(&needle)
+                && !el.is_password().unwrap_or(true)
+                && el.get_pattern::<UIValuePattern>().is_ok()
+            {
+                partial_candidate = Some((el, name));
             }
-        } else if partial_candidate.is_none()
-            && needle.len() >= 3
-            && lower.contains(&needle)
-            && !el.is_password().unwrap_or(true)
-        {
-            partial_candidate = Some((el, name));
         }
     }
 
