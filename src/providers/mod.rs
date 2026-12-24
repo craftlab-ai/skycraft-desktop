@@ -62,6 +62,8 @@ pub struct StepContext<'a> {
     pub frame: &'a CapturedFrame,
     pub ui_snapshot: &'a UiSnapshot,
     pub history: &'a [String],
+    pub open_windows: &'a [String],
+    pub suggested_apps: &'a [String],
 }
 
 /// Full Antigravity Power Mode: lets `agy.exe` use its entire native toolset
@@ -138,14 +140,11 @@ Se o usuário estiver pedindo para mexer na tela/abrir aplicativo/clicar em algo
 Responda APENAS o JSON."#
     );
 
-    let dummy_path = std::env::temp_dir().join("skycraft_frame.jpg");
     let raw = match provider {
-        ProviderKind::Antigravity => {
-            antigravity::invoke(&binary, &prompt, &dummy_path, guard).await?
-        }
-        ProviderKind::Claude => claude::invoke(&binary, &prompt, &dummy_path, guard).await?,
-        ProviderKind::Codex => codex::invoke(&binary, &prompt, &dummy_path, guard).await?,
-        ProviderKind::Gemini => gemini::invoke(&binary, &prompt, &dummy_path, guard).await?,
+        ProviderKind::Antigravity => antigravity::invoke(&binary, &prompt, None, guard).await?,
+        ProviderKind::Claude => claude::invoke(&binary, &prompt, None, guard).await?,
+        ProviderKind::Codex => codex::invoke(&binary, &prompt, None, guard).await?,
+        ProviderKind::Gemini => gemini::invoke(&binary, &prompt, None, guard).await?,
     };
 
     parse_decision(&raw)
@@ -165,13 +164,12 @@ pub async fn request_next_action(
     })?;
 
     let prompt = build_agent_prompt(ctx);
+    let img = Some(ctx.frame.path.as_path());
     let raw = match provider {
-        ProviderKind::Antigravity => {
-            antigravity::invoke(&binary, &prompt, &ctx.frame.path, guard).await?
-        }
-        ProviderKind::Claude => claude::invoke(&binary, &prompt, &ctx.frame.path, guard).await?,
-        ProviderKind::Codex => codex::invoke(&binary, &prompt, &ctx.frame.path, guard).await?,
-        ProviderKind::Gemini => gemini::invoke(&binary, &prompt, &ctx.frame.path, guard).await?,
+        ProviderKind::Antigravity => antigravity::invoke(&binary, &prompt, img, guard).await?,
+        ProviderKind::Claude => claude::invoke(&binary, &prompt, img, guard).await?,
+        ProviderKind::Codex => codex::invoke(&binary, &prompt, img, guard).await?,
+        ProviderKind::Gemini => gemini::invoke(&binary, &prompt, img, guard).await?,
     };
 
     parse_decision(&raw)
@@ -184,6 +182,16 @@ pub fn build_agent_prompt(ctx: &StepContext<'_>) -> String {
     } else {
         ctx.history.join("\n")
     };
+    let open_windows_block = if ctx.open_windows.is_empty() {
+        "Nenhuma listada.".to_string()
+    } else {
+        ctx.open_windows.join(" | ")
+    };
+    let apps_block = if ctx.suggested_apps.is_empty() {
+        "Índice local disponível via launch_app.".to_string()
+    } else {
+        ctx.suggested_apps.join(", ")
+    };
 
     format!(
         r#"Você é o Skycraft, um agente desktop preciso rodando no Windows.
@@ -191,6 +199,8 @@ OBJETIVO DO USUÁRIO: {goal}
 PASSO ATUAL: {step}/{max_steps}
 RESOLUÇÃO REAL DA TELA: {sw}x{sh} pixels (todas as coordenadas x,y DEVEM estar na resolução real da tela).
 JANELA ATIVA: "{window}"
+JANELAS ABERTAS: {open_windows}
+APPS INSTALADOS RELEVANTES: {suggested_apps}
 SCREENSHOT ATUAL: {img_path}
 
 ELEMENTOS INTERATIVOS DETECTADOS (Windows UI Automation — coordenadas x,y exatas na tela):
@@ -202,7 +212,7 @@ HISTÓRICO DE AÇÕES JÁ EXECUTADAS:
 INSTRUÇÕES OBRIGATÓRIAS:
 1. Se o usuário estiver apenas conversando ou fazendo uma pergunta, responda imediatamente com:
    {{"thought": "conversa", "actions": [{{"type": "reply", "message": "sua resposta curta e natural em português"}}]}}
-2. Para tarefas no PC, você PODE e DEVE agrupar uma SEQUÊNCIA de ações rápidas em `actions` no mesmo turno (ex: abrir app via Win+R, esperar 300ms, digitar nome + Enter, esperar 700ms, digitar texto, e terminar com `done`). Isso torna a execução 5x mais rápida!
+2. Para abrir ou trocar de aplicativo, USE SEMPRE `launch_app` ou `focus_window` (NUNCA aperte Win+R ou clique no Menu Iniciar!). Você PODE e DEVE agrupar uma SEQUÊNCIA de ações rápidas em `actions` no mesmo turno (ex: `launch_app`, `wait` 600ms, digitar texto ou `ui_click`, e terminar com `done`). Isso torna a execução 5x mais rápida!
 3. Se alguma ação for de risco (enviar mensagem/e-mail, apagar arquivo, fechar app com Alt+F4, comprar/pagar), defina `"needs_confirmation": true` e `"confirm_prompt": "descrição curta do que vai fazer"`.
 4. Prefira sempre as coordenadas exatas (x, y) de UI Automation acima quando disponíveis.
 5. Responda EXCLUSIVAMENTE com UM objeto JSON válido (sem texto extra antes ou depois):
@@ -215,6 +225,8 @@ INSTRUÇÕES OBRIGATÓRIAS:
 
 AÇÕES PERMITIDAS:
 - {{"type": "reply", "message": "resposta direta falada para conversar com o usuário"}}
+- {{"type": "launch_app", "query": "nome do app instalado (abre ou foca instantaneamente via índice local)"}}
+- {{"type": "focus_window", "target": "título ou nome do processo de uma janela já aberta"}}
 - {{"type": "ui_click", "name": "nome exato do botão/aba na lista de UI Automation (clica sem mover mouse)"}}
 - {{"type": "ui_type", "name": "nome exato do campo na lista de UI Automation", "text": "texto"}}
 - {{"type": "click", "x": 100, "y": 200}}
@@ -222,7 +234,7 @@ AÇÕES PERMITIDAS:
 - {{"type": "right_click", "x": 100, "y": 200}}
 - {{"type": "move", "x": 100, "y": 200}}
 - {{"type": "type_text", "text": "texto aqui", "press_enter": true}}
-- {{"type": "hotkey", "keys": ["win", "r"]}}
+- {{"type": "hotkey", "keys": ["ctrl", "k"]}}
 - {{"type": "scroll", "delta": -3}}
 - {{"type": "wait", "ms": 400}}
 - {{"type": "done", "message": "resumo curto falado do que foi concluído"}}"#,
@@ -232,6 +244,8 @@ AÇÕES PERMITIDAS:
         sw = ctx.frame.screen_width,
         sh = ctx.frame.screen_height,
         window = ctx.ui_snapshot.active_window,
+        open_windows = open_windows_block,
+        suggested_apps = apps_block,
         img_path = ctx.frame.path.display(),
         ui_json = ui_json,
         history = history_block,
@@ -279,8 +293,71 @@ pub fn build_hidden_command(binary: &Path, args: &[String]) -> Command {
     cmd
 }
 
-/// Runs a one-shot CLI subprocess with `kill_on_drop(true)`, 45s timeout, and immediate
-/// `tokio::select!` cancellation whenever `guard.is_killed()` triggers.
+/// Builds a standard blocking `std::process::Command` handling `.exe`, `.cmd`/`.bat`, and `.ps1`
+/// on Windows without flashing a console window.
+pub fn build_hidden_std_command(binary: &Path, args: &[String]) -> std::process::Command {
+    let ext = binary
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_lowercase();
+
+    let mut cmd = if ext == "cmd" || ext == "bat" {
+        let mut c = std::process::Command::new("cmd");
+        c.arg("/C").arg(binary);
+        for a in args {
+            c.arg(a);
+        }
+        c
+    } else if ext == "ps1" {
+        let mut c = std::process::Command::new("powershell");
+        c.args(["-NoProfile", "-ExecutionPolicy", "Bypass", "-File"])
+            .arg(binary);
+        for a in args {
+            c.arg(a);
+        }
+        c
+    } else {
+        let mut c = std::process::Command::new(binary);
+        for a in args {
+            c.arg(a);
+        }
+        c
+    };
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+
+    cmd
+}
+
+/// Terminates a Windows process AND its entire child tree (critical for `.cmd`/`.bat` shims
+/// that spawn `node.exe` grandchildren, which `kill_on_drop` alone would leave orphaned).
+pub fn kill_process_tree(pid: Option<u32>) {
+    let Some(pid) = pid else {
+        return;
+    };
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = std::process::Command::new("taskkill");
+        cmd.args(["/PID", &pid.to_string(), "/T", "/F"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW);
+        let _ = cmd.spawn().and_then(|mut c| c.wait());
+    }
+}
+
+/// Runs a one-shot CLI subprocess with `kill_on_drop(true)`, full process-tree cleanup on
+/// timeout/cancel, 45s timeout covering both `stdin` write and output wait, and instant
+/// `Notify`-driven `tokio::select!` cancellation.
 pub async fn run_cancellable_cli(
     mut cmd: Command,
     stdin_payload: &str,
@@ -299,31 +376,40 @@ pub async fn run_cancellable_cli(
     let mut child = cmd
         .spawn()
         .with_context(|| format!("Falha ao iniciar processo do {label} CLI"))?;
+    let pid = child.id();
 
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin
-            .write_all(stdin_payload.as_bytes())
-            .await
-            .with_context(|| format!("Falha ao enviar prompt para stdin do {label}"))?;
-        drop(stdin);
-    }
-
-    let kill_wait = async {
-        while !guard.is_killed() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
+    let payload_bytes = stdin_payload.as_bytes();
+    let io_fut = async {
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(e) = stdin.write_all(payload_bytes).await
+                && e.kind() != std::io::ErrorKind::BrokenPipe
+            {
+                return Err(anyhow!("Falha ao enviar prompt para stdin do {label}: {e}"));
+            }
+            drop(stdin);
         }
+        child
+            .wait_with_output()
+            .await
+            .map_err(|e| anyhow!("Erro aguardando {label} CLI: {e}"))
     };
 
     let output = tokio::select! {
-        res = timeout(Duration::from_secs(45), child.wait_with_output()) => {
+        res = timeout(Duration::from_secs(45), io_fut) => {
             match res {
                 Ok(Ok(out)) => out,
-                Ok(Err(e)) => return Err(anyhow!("Erro aguardando {label} CLI: {e}")),
-                Err(_) => return Err(anyhow!("Timeout (45s) aguardando resposta do {label} CLI")),
+                Ok(Err(e)) => {
+                    kill_process_tree(pid);
+                    return Err(e);
+                }
+                Err(_) => {
+                    kill_process_tree(pid);
+                    return Err(anyhow!("Timeout (45s) aguardando resposta do {label} CLI"));
+                }
             }
         }
-        _ = kill_wait => {
-            // `child` is dropped with `kill_on_drop(true)`
+        _ = guard.cancelled() => {
+            kill_process_tree(pid);
             return Err(anyhow!("Interrompido pelo usuário"));
         }
     };
@@ -424,5 +510,15 @@ mod tests {
     #[test]
     fn parse_decision_rejects_plain_text() {
         assert!(parse_decision("Apenas texto sem JSON").is_err());
+    }
+
+    #[test]
+    fn parse_decision_supports_launch_app_and_focus_window() {
+        let raw = r#"{"thought":"abrir e focar","actions":[{"type":"launch_app","query":"Spotify"},{"type":"focus_window","target":"Chrome"}]}"#;
+        let d = parse_decision(raw).expect("should parse OS primitives");
+        let (_, actions, _, _) = d.into_action_list();
+        assert_eq!(actions.len(), 2);
+        assert!(actions[0].is_mutating());
+        assert!(actions[1].is_mutating());
     }
 }

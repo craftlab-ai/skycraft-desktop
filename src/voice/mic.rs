@@ -53,72 +53,90 @@ impl MicListener {
         let mut vad = VadState::new();
 
         let stream = match config.sample_format() {
-            cpal::SampleFormat::F32 => device.build_input_stream(
-                &config.into(),
-                move |data: &[f32], _| {
-                    process_samples(
-                        data,
-                        channels,
-                        sample_rate,
-                        &listening_enabled,
-                        &tts_speaking,
-                        &mic_level_bits,
-                        &utterance_tx,
-                        &mut speech_buf,
-                        &mut pre_roll,
-                        pre_roll_cap,
-                        &mut vad,
-                    );
-                },
-                |err| eprintln!("Erro no stream de microfone: {err}"),
-                None,
-            )?,
-            cpal::SampleFormat::I16 => device.build_input_stream(
-                &config.into(),
-                move |data: &[i16], _| {
-                    let converted: Vec<f32> =
-                        data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
-                    process_samples(
-                        &converted,
-                        channels,
-                        sample_rate,
-                        &listening_enabled,
-                        &tts_speaking,
-                        &mic_level_bits,
-                        &utterance_tx,
-                        &mut speech_buf,
-                        &mut pre_roll,
-                        pre_roll_cap,
-                        &mut vad,
-                    );
-                },
-                |err| eprintln!("Erro no stream de microfone: {err}"),
-                None,
-            )?,
-            cpal::SampleFormat::U16 => device.build_input_stream(
-                &config.into(),
-                move |data: &[u16], _| {
-                    let converted: Vec<f32> = data
-                        .iter()
-                        .map(|&s| (s as f32 - 32768.0) / 32768.0)
-                        .collect();
-                    process_samples(
-                        &converted,
-                        channels,
-                        sample_rate,
-                        &listening_enabled,
-                        &tts_speaking,
-                        &mic_level_bits,
-                        &utterance_tx,
-                        &mut speech_buf,
-                        &mut pre_roll,
-                        pre_roll_cap,
-                        &mut vad,
-                    );
-                },
-                |err| eprintln!("Erro no stream de microfone: {err}"),
-                None,
-            )?,
+            cpal::SampleFormat::F32 => {
+                let err_level = mic_level_bits.clone();
+                device.build_input_stream(
+                    &config.into(),
+                    move |data: &[f32], _| {
+                        process_samples(
+                            data,
+                            channels,
+                            sample_rate,
+                            &listening_enabled,
+                            &tts_speaking,
+                            &mic_level_bits,
+                            &utterance_tx,
+                            &mut speech_buf,
+                            &mut pre_roll,
+                            pre_roll_cap,
+                            &mut vad,
+                        );
+                    },
+                    move |err| {
+                        err_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                        eprintln!("Erro no stream de microfone: {err}");
+                    },
+                    None,
+                )?
+            }
+            cpal::SampleFormat::I16 => {
+                let err_level = mic_level_bits.clone();
+                device.build_input_stream(
+                    &config.into(),
+                    move |data: &[i16], _| {
+                        let converted: Vec<f32> =
+                            data.iter().map(|&s| s as f32 / i16::MAX as f32).collect();
+                        process_samples(
+                            &converted,
+                            channels,
+                            sample_rate,
+                            &listening_enabled,
+                            &tts_speaking,
+                            &mic_level_bits,
+                            &utterance_tx,
+                            &mut speech_buf,
+                            &mut pre_roll,
+                            pre_roll_cap,
+                            &mut vad,
+                        );
+                    },
+                    move |err| {
+                        err_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                        eprintln!("Erro no stream de microfone: {err}");
+                    },
+                    None,
+                )?
+            }
+            cpal::SampleFormat::U16 => {
+                let err_level = mic_level_bits.clone();
+                device.build_input_stream(
+                    &config.into(),
+                    move |data: &[u16], _| {
+                        let converted: Vec<f32> = data
+                            .iter()
+                            .map(|&s| (s as f32 - 32768.0) / 32768.0)
+                            .collect();
+                        process_samples(
+                            &converted,
+                            channels,
+                            sample_rate,
+                            &listening_enabled,
+                            &tts_speaking,
+                            &mic_level_bits,
+                            &utterance_tx,
+                            &mut speech_buf,
+                            &mut pre_roll,
+                            pre_roll_cap,
+                            &mut vad,
+                        );
+                    },
+                    move |err| {
+                        err_level.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                        eprintln!("Erro no stream de microfone: {err}");
+                    },
+                    None,
+                )?
+            }
             other => return Err(anyhow!("Formato de áudio não suportado: {other:?}")),
         };
 
@@ -136,6 +154,8 @@ struct VadState {
     peak_rms: f32,
     steady_noise_since: Option<Instant>,
     steady_ref_rms: f32,
+    flat_noise_since: Option<Instant>,
+    flat_ref_rms: f32,
     early_sent: bool,
     last_voice_time: Instant,
     speech_start: Instant,
@@ -150,6 +170,8 @@ impl VadState {
             peak_rms: 0.0,
             steady_noise_since: None,
             steady_ref_rms: 0.0,
+            flat_noise_since: None,
+            flat_ref_rms: 0.0,
             early_sent: false,
             last_voice_time: now,
             speech_start: now,
@@ -160,6 +182,7 @@ impl VadState {
         self.is_speaking = false;
         self.peak_rms = 0.0;
         self.steady_noise_since = None;
+        self.flat_noise_since = None;
         self.early_sent = false;
     }
 }
@@ -224,6 +247,8 @@ fn process_samples(
             vad.speech_start = now;
             vad.peak_rms = rms;
             vad.steady_noise_since = None;
+            vad.flat_noise_since = Some(now);
+            vad.flat_ref_rms = rms;
             vad.early_sent = false;
             speech_buf.clear();
             speech_buf.extend(pre_roll.drain(..));
@@ -237,6 +262,30 @@ fn process_samples(
             }
         }
 
+        // Stationary noise escape: even if noise started from rest (so peak_rms == rms),
+        // an unmodulated signal staying within 1.45x for >= 2.5s is fan/AC hum, not speech.
+        match vad.flat_noise_since {
+            None => {
+                vad.flat_noise_since = Some(now);
+                vad.flat_ref_rms = rms;
+            }
+            Some(since) => {
+                let flat_ratio =
+                    (rms / vad.flat_ref_rms.max(1e-5)).max(vad.flat_ref_rms / rms.max(1e-5));
+                if flat_ratio <= 1.45 {
+                    if now.duration_since(since) >= Duration::from_millis(2500) {
+                        vad.noise_floor = (rms * 1.15).clamp(0.004, 0.05);
+                        speech_buf.clear();
+                        vad.reset_utterance();
+                        return;
+                    }
+                } else {
+                    vad.flat_noise_since = Some(now);
+                    vad.flat_ref_rms = rms;
+                }
+            }
+        }
+
         // Noise Escape: detect steady ambient noise (fan/cooler) >= 10dB below peak RMS
         if rms < vad.peak_rms * 0.32 {
             match vad.steady_noise_since {
@@ -245,7 +294,8 @@ fn process_samples(
                     vad.steady_ref_rms = rms;
                 }
                 Some(since) => {
-                    let ratio = (rms / vad.steady_ref_rms.max(1e-5)).max(vad.steady_ref_rms / rms.max(1e-5));
+                    let ratio = (rms / vad.steady_ref_rms.max(1e-5))
+                        .max(vad.steady_ref_rms / rms.max(1e-5));
                     if ratio <= 2.0 {
                         if now.duration_since(since) >= Duration::from_millis(700) {
                             // Escape steady fan noise and lift noise floor
@@ -265,6 +315,14 @@ fn process_samples(
         }
 
         speech_buf.extend_from_slice(&mono);
+
+        // Hard duration & memory cap even under continuous loud signal >= dynamic_threshold
+        let max_samples = (sample_rate as usize).saturating_mul(16).max(16_000);
+        if now.duration_since(vad.speech_start) >= max_speech_dur
+            || speech_buf.len() >= max_samples
+        {
+            finalize_utterance(speech_buf, sample_rate, vad, utterance_tx);
+        }
     } else if vad.is_speaking {
         speech_buf.extend_from_slice(&mono);
         let silent_for = now.duration_since(vad.last_voice_time);
@@ -341,4 +399,43 @@ fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
         out.push(a + (b - a) * frac);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc;
+
+    #[test]
+    fn vad_enforces_hard_cap_under_continuous_loud_signal() {
+        let listening = AtomicBool::new(true);
+        let tts = AtomicBool::new(false);
+        let level = AtomicU32::new(0);
+        let (tx, rx) = mpsc::channel();
+        let mut speech_buf = Vec::new();
+        let mut pre_roll = VecDeque::new();
+        let mut vad = VadState::new();
+
+        // Feed > 16s worth of continuous loud chunks (16kHz, 1600 samples = 100ms per chunk)
+        let chunk = vec![0.35_f32; 1600];
+        for _ in 0..170 {
+            process_samples(
+                &chunk,
+                1,
+                16_000,
+                &listening,
+                &tts,
+                &level,
+                &tx,
+                &mut speech_buf,
+                &mut pre_roll,
+                4800,
+                &mut vad,
+            );
+        }
+
+        // Must have finalized at least once and bounded `speech_buf` instead of growing forever
+        assert!(rx.try_recv().is_ok());
+        assert!(speech_buf.len() < 16_000 * 16);
+    }
 }

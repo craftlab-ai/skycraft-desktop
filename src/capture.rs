@@ -28,6 +28,8 @@ pub fn capture_primary_screen(password_rects: &[(i32, i32, i32, i32)]) -> Result
 
     let screen_width = monitor.width().context("Falha ao ler largura do monitor")?;
     let screen_height = monitor.height().context("Falha ao ler altura do monitor")?;
+    let monitor_x = monitor.x().unwrap_or(0);
+    let monitor_y = monitor.y().unwrap_or(0);
 
     let rgba = monitor
         .capture_image()
@@ -54,8 +56,13 @@ pub fn capture_primary_screen(password_rects: &[(i32, i32, i32, i32)]) -> Result
 
     let mut rgb = resized.to_rgb8();
 
-    // Fail-closed privacy: paint solid black (+6px safety padding) over every detected password field
-    mask_password_rects(&mut rgb, screen_width, screen_height, password_rects);
+    // Fail-closed privacy: subtract monitor origin so multi-monitor offsets align accurately,
+    // then paint solid black (+6px safety padding) over every detected password field.
+    let relative_rects: Vec<(i32, i32, i32, i32)> = password_rects
+        .iter()
+        .map(|&(l, t, r, b)| (l - monitor_x, t - monitor_y, r - monitor_x, b - monitor_y))
+        .collect();
+    mask_password_rects(&mut rgb, screen_width, screen_height, &relative_rects);
 
     let path = std::env::temp_dir().join("skycraft_frame.jpg");
     rgb.save_with_format(&path, image::ImageFormat::Jpeg)

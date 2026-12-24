@@ -18,25 +18,31 @@ Stop-Process -Name skycraft -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 250
 
 Write-Host "==> [3/$totalSteps] Rodando cargo test (testes unitarios anti-regressao)..." -ForegroundColor Cyan
-cargo test --quiet 2>&1 | Select-Object -Last 25
-if ($LASTEXITCODE -ne 0) {
+$testOut = cmd /c "cargo test --quiet 2>&1"
+$testCode = $LASTEXITCODE
+$testOut | Select-Object -Last 25
+if ($testCode -ne 0) {
     Write-Host "ERRO: cargo test falhou!" -ForegroundColor Red
-    exit $LASTEXITCODE
+    exit $testCode
 }
 
 Write-Host "==> [4/$totalSteps] Rodando cargo clippy --all-targets -- -D warnings..." -ForegroundColor Cyan
-cargo clippy --all-targets --message-format=short -- -D warnings 2>&1 | Select-Object -Last 25
-if ($LASTEXITCODE -ne 0) {
+$clippyOut = cmd /c "cargo clippy --all-targets --message-format=short -- -D warnings 2>&1"
+$clippyCode = $LASTEXITCODE
+$clippyOut | Select-Object -Last 25
+if ($clippyCode -ne 0) {
     Write-Host "ERRO: cargo clippy falhou!" -ForegroundColor Red
-    exit $LASTEXITCODE
+    exit $clippyCode
 }
 
 if (-not $Quick) {
     Write-Host "==> [5/$totalSteps] Compilando binario final --release..." -ForegroundColor Cyan
-    cargo build --release --message-format=short 2>&1 | Select-Object -Last 25
-    if ($LASTEXITCODE -ne 0) {
+    $buildOut = cmd /c "cargo build --release --message-format=short 2>&1"
+    $buildCode = $LASTEXITCODE
+    $buildOut | Select-Object -Last 25
+    if ($buildCode -ne 0) {
         Write-Host "ERRO: cargo build --release falhou!" -ForegroundColor Red
-        exit $LASTEXITCODE
+        exit $buildCode
     }
 }
 

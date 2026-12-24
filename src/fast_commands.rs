@@ -1,15 +1,14 @@
+use crate::app_index::{self, LaunchOutcome};
 use crate::control::{self, DesktopAction};
 use crate::safety::SafetyGuard;
 use chrono::Local;
-use std::process::Command;
 
-#[cfg(target_os = "windows")]
-use std::os::windows::process::CommandExt;
-
-/// Ultra-fast local Rust router (< 5ms, zero AI call) for everyday Portuguese voice commands.
+/// Ultra-fast local Rust router (< 5ms, zero AI call) for everyday Portuguese voice commands,
+/// backed by dynamic Windows app indexing, fuzzy phonetic matching, frecency ranking, and window focus.
 /// Returns `Some(spoken_reply)` if handled immediately, or `None` to fall through to AI.
 pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
     let lower = goal.trim().to_lowercase();
+    let norm = app_index::normalize_pt(goal);
 
     // 0. Standalone cancel / stop words (< 1ms, zero AI call)
     let cancel_words = [
@@ -39,105 +38,65 @@ pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
         return Some(format!("Hoje é {}.", now.format("%d/%m/%Y")));
     }
 
-    // 2. Quick app launcher (only if user clearly asked to open/launch)
-    let wants_open = lower.starts_with("abre ")
-        || lower.starts_with("abra ")
-        || lower.starts_with("abrir ")
-        || lower.contains("abre o ")
-        || lower.contains("abra o ")
-        || lower.contains("abre a ")
-        || lower.contains("abra a ");
+    // 1.5. Refresh local app index on voice demand
+    if is_refresh_apps_command(&norm) {
+        app_index::refresh_async();
+        let count = app_index::indexed_app_count();
+        return Some(format!(
+            "Atualizando a lista de aplicativos do notebook. Atualmente tenho {count} registrados."
+        ));
+    }
 
-    // If the user also wants to type/search inside the app, let the AI handle the multi-step sequence!
-    let has_followup = lower.contains(" e ")
-        || lower.contains("escrev")
-        || lower.contains("digit")
-        || lower.contains("pesquis")
-        || lower.contains("busc");
+    // 1.6. Voice-trained personal alias ("chama o Visual Studio Code de código")
+    if let Some((app_query, alias)) = parse_alias_command(&norm) {
+        return match app_index::add_user_alias(&alias, &app_query) {
+            Ok((saved_alias, display_name)) => Some(format!(
+                "Combinado! Quando você falar {saved_alias}, eu abro {display_name}."
+            )),
+            Err(e) => Some(format!("Não consegui salvar o apelido: {e}")),
+        };
+    }
 
-    if wants_open && !has_followup {
-        if lower.contains("bloco de notas") || lower.contains("notepad") {
-            launch_windows("notepad");
-            return Some("Abrindo o Bloco de Notas.".into());
+    // 2. Dynamic app launcher & window switcher (zero AI call when single-step)
+    if !has_multistep_followup(&norm) {
+        // 2a. Explicit focus/switch window intent ("vai pro spotify", "muda pro chrome", "foca no discord")
+        if let Some(target_query) = parse_focus_intent(&norm) {
+            if let Ok(title) = app_index::focus_window_by_query(&target_query, guard) {
+                return Some(format!("Trazendo {title} para frente."));
+            }
+            if let Ok(outcome) = app_index::launch_or_focus_app(&target_query, guard, false) {
+                return Some(format_launch_outcome(outcome));
+            }
         }
-        if lower.contains("calculadora") || lower.contains("calc") {
-            launch_windows("calc");
-            return Some("Abrindo a Calculadora.".into());
-        }
-        if lower.contains("chrome") {
-            launch_windows("chrome");
-            return Some("Abrindo o Chrome.".into());
-        }
-        if lower.contains("edge") {
-            launch_windows("msedge");
-            return Some("Abrindo o Edge.".into());
-        }
-        if lower.contains("explorador") || lower.contains("arquivos") {
-            launch_windows("explorer");
-            return Some("Abrindo o Explorador de Arquivos.".into());
-        }
-        if lower.contains("terminal") || lower.contains("powershell") {
-            launch_windows("wt");
-            return Some("Abrindo o Terminal.".into());
-        }
-        if lower.contains("configurações") || lower.contains("configuracoes") {
-            launch_windows("ms-settings:");
-            return Some("Abrindo as Configurações.".into());
-        }
-        if lower.contains("youtube") {
-            launch_windows("https://www.youtube.com");
-            return Some("Abrindo o YouTube.".into());
-        }
-        if lower.contains("whatsapp") {
-            launch_windows("https://web.whatsapp.com");
-            return Some("Abrindo o WhatsApp.".into());
+
+        // 2b. Explicit open/launch intent ("abre o discord", "inicia o power bi", "abre um novo bloco de notas")
+        if let Some((app_query, force_new)) = parse_open_intent(&norm)
+            && let Ok(outcome) = app_index::launch_or_focus_app(&app_query, guard, force_new)
+        {
+            return Some(format_launch_outcome(outcome));
         }
     }
 
     // 3. Instant OS hotkeys
-    if lower.contains("minimiza tudo") || lower.contains("área de trabalho") || lower.contains("area de trabalho") {
-        let _ = control::execute_action(
-            &DesktopAction::Hotkey {
-                keys: vec!["win".into(), "d".into()],
-            },
+    if lower.contains("minimiza tudo")
+        || lower.contains("área de trabalho")
+        || lower.contains("area de trabalho")
+    {
+        return Some(run_instant_hotkey(
+            &["win", "d"],
+            1,
             guard,
-            None,
-            None,
-        );
-        return Some("Mostrando a área de trabalho.".into());
+            "Mostrando a área de trabalho.",
+        ));
     }
     if lower == "copia" || lower == "copiar" || lower == "copia isso" {
-        let _ = control::execute_action(
-            &DesktopAction::Hotkey {
-                keys: vec!["ctrl".into(), "c".into()],
-            },
-            guard,
-            None,
-            None,
-        );
-        return Some("Copiado.".into());
+        return Some(run_instant_hotkey(&["ctrl", "c"], 1, guard, "Copiado."));
     }
     if lower == "cola" || lower == "colar" || lower == "cola isso" {
-        let _ = control::execute_action(
-            &DesktopAction::Hotkey {
-                keys: vec!["ctrl".into(), "v".into()],
-            },
-            guard,
-            None,
-            None,
-        );
-        return Some("Colado.".into());
+        return Some(run_instant_hotkey(&["ctrl", "v"], 1, guard, "Colado."));
     }
     if lower == "desfaz" || lower == "desfazer" {
-        let _ = control::execute_action(
-            &DesktopAction::Hotkey {
-                keys: vec!["ctrl".into(), "z".into()],
-            },
-            guard,
-            None,
-            None,
-        );
-        return Some("Desfeito.".into());
+        return Some(run_instant_hotkey(&["ctrl", "z"], 1, guard, "Desfeito."));
     }
 
     // 4. Instant media / volume keys
@@ -148,77 +107,249 @@ pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
         || lower == "pausa"
         || lower == "play"
     {
-        let _ = control::execute_action(
-            &DesktopAction::Hotkey {
-                keys: vec!["media_play_pause".into()],
-            },
+        return Some(run_instant_hotkey(
+            &["media_play_pause"],
+            1,
             guard,
-            None,
-            None,
-        );
-        return Some("Ok.".into());
+            "Ok.",
+        ));
     }
     if lower.contains("próxima música") || lower.contains("proxima musica") {
-        let _ = control::execute_action(
-            &DesktopAction::Hotkey {
-                keys: vec!["media_next".into()],
-            },
+        return Some(run_instant_hotkey(
+            &["media_next"],
+            1,
             guard,
-            None,
-            None,
-        );
-        return Some("Próxima faixa.".into());
+            "Próxima faixa.",
+        ));
     }
     if lower.contains("aumenta o volume") || lower.contains("aumentar volume") {
-        for _ in 0..4 {
-            let _ = control::execute_action(
-                &DesktopAction::Hotkey {
-                    keys: vec!["volume_up".into()],
-                },
-                guard,
-                None,
-                None,
-            );
-        }
-        return Some("Volume aumentado.".into());
+        return Some(run_instant_hotkey(
+            &["volume_up"],
+            4,
+            guard,
+            "Volume aumentado.",
+        ));
     }
     if lower.contains("abaixa o volume") || lower.contains("diminui o volume") {
-        for _ in 0..4 {
-            let _ = control::execute_action(
-                &DesktopAction::Hotkey {
-                    keys: vec!["volume_down".into()],
-                },
-                guard,
-                None,
-                None,
-            );
-        }
-        return Some("Volume diminuído.".into());
-    }
-    if lower.contains("muta") || lower.contains("silencia o pc") || lower == "mudo" {
-        let _ = control::execute_action(
-            &DesktopAction::Hotkey {
-                keys: vec!["volume_mute".into()],
-            },
+        return Some(run_instant_hotkey(
+            &["volume_down"],
+            4,
             guard,
-            None,
-            None,
-        );
-        return Some("Áudio alternado.".into());
+            "Volume diminuído.",
+        ));
+    }
+    if has_word(&lower, "muta")
+        || has_word(&lower, "mutar")
+        || lower.contains("silencia o pc")
+        || lower == "mudo"
+    {
+        return Some(run_instant_hotkey(
+            &["volume_mute"],
+            1,
+            guard,
+            "Áudio alternado.",
+        ));
     }
 
     None
 }
 
-fn launch_windows(target: &str) {
-    let mut cmd = Command::new("cmd");
-    cmd.args(["/C", "start", "", target]);
-    #[cfg(target_os = "windows")]
-    {
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
+/// Speculative Fast-Path pre-launcher for compound multi-step commands
+/// (e.g. `"abre o Spotify e coloca rock"` or `"abre o Excel e soma a coluna"`).
+/// Opens or focuses the native app immediately before Step 1's screenshot, cutting 1–2 LLM turns.
+pub fn try_prelaunch_compound(goal: &str, guard: &SafetyGuard) -> Option<String> {
+    let norm = app_index::normalize_pt(goal);
+    if !has_multistep_followup(&norm) {
+        return None;
     }
-    let _ = cmd.spawn();
+
+    let (app_query, force_new) = extract_compound_app_query(&norm)?;
+    let matched = app_index::find_best_match(&app_query, 0.80)?;
+    if matched.target.is_web_url() {
+        return None;
+    }
+
+    match app_index::launch_or_focus_app(&app_query, guard, force_new) {
+        Ok(LaunchOutcome::Focused {
+            display_name,
+            window_title,
+        }) => Some(format!(
+            "Aplicativo \"{display_name}\" já foi focado automaticamente ({window_title})."
+        )),
+        Ok(LaunchOutcome::Launched { display_name }) => Some(format!(
+            "Aplicativo \"{display_name}\" já foi aberto automaticamente via Fast-Path."
+        )),
+        Err(_) => None,
+    }
+}
+
+fn format_launch_outcome(outcome: LaunchOutcome) -> String {
+    match outcome {
+        LaunchOutcome::Focused { display_name, .. } => {
+            format!("Trazendo {display_name} para frente.")
+        }
+        LaunchOutcome::Launched { display_name } => format!("Abrindo {display_name}."),
+    }
+}
+
+fn is_refresh_apps_command(norm: &str) -> bool {
+    let triggers = [
+        "atualiza lista de apps",
+        "atualizar lista de apps",
+        "atualiza os apps",
+        "atualizar os apps",
+        "atualiza os aplicativos",
+        "atualizar os aplicativos",
+        "recarrega os apps",
+        "recarregar os apps",
+        "recarrega os aplicativos",
+        "reindexa os apps",
+        "escanear aplicativos",
+    ];
+    triggers.iter().any(|t| norm.contains(t))
+}
+
+fn has_multistep_followup(norm: &str) -> bool {
+    norm.contains(" e ")
+        || norm.contains("escrev")
+        || norm.contains("digit")
+        || norm.contains("pesquis")
+        || norm.contains("busc")
+        || norm.contains("mand")
+        || norm.contains("envi")
+        || norm.contains("coloc")
+        || norm.contains("toc")
+        || norm.contains("cria")
+        || norm.contains("soma")
+}
+
+/// Parses `"chama o <app> de <apelido>"` / `"apelida o <app> de <apelido>"`.
+fn parse_alias_command(norm: &str) -> Option<(String, String)> {
+    let prefixes = [
+        "chama o ",
+        "chama a ",
+        "chame o ",
+        "chame a ",
+        "apelida o ",
+        "apelida a ",
+        "apelide o ",
+        "apelide a ",
+    ];
+    for p in prefixes {
+        if let Some(rest) = norm.strip_prefix(p)
+            && let Some((app_part, alias_part)) = rest.rsplit_once(" de ")
+        {
+            let app = app_index::strip_leading_articles(app_part).trim();
+            let alias = app_index::strip_leading_articles(alias_part).trim();
+            if app.len() >= 2 && alias.len() >= 2 && alias.split_whitespace().count() <= 3 {
+                return Some((app.to_string(), alias.to_string()));
+            }
+        }
+    }
+    None
+}
+
+fn parse_focus_intent(norm: &str) -> Option<String> {
+    let prefixes = [
+        "vai pro ",
+        "vai pra ",
+        "vai para o ",
+        "vai para a ",
+        "vai para ",
+        "muda pro ",
+        "muda pra ",
+        "muda para o ",
+        "muda para a ",
+        "alterna pro ",
+        "alterna pra ",
+        "foca no ",
+        "foca na ",
+        "focar no ",
+        "focar na ",
+        "traz o ",
+        "traz a ",
+        "mostra o ",
+        "mostra a ",
+    ];
+    for p in prefixes {
+        if let Some(rest) = norm.strip_prefix(p) {
+            let cleaned = app_index::strip_leading_articles(rest);
+            if cleaned.len() >= 2 && cleaned.split_whitespace().count() <= 5 {
+                return Some(cleaned.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn parse_open_intent(norm: &str) -> Option<(String, bool)> {
+    let cues = [
+        "abre ",
+        "abra ",
+        "abrir ",
+        "inicia ",
+        "inicie ",
+        "iniciar ",
+        "executa ",
+        "execute ",
+        "executar ",
+        "roda ",
+        "rodar ",
+        "lanca ",
+        "lancar ",
+    ];
+
+    for cue in cues {
+        let rest_opt = norm.strip_prefix(cue).or_else(|| {
+            let spaced = format!(" {cue}");
+            norm.find(&spaced).map(|idx| &norm[idx + spaced.len()..])
+        });
+        if let Some(rest) = rest_opt {
+            let rest = rest.trim();
+            let force_new = rest.starts_with("um novo ")
+                || rest.starts_with("uma nova ")
+                || rest.starts_with("novo ")
+                || rest.starts_with("nova ")
+                || rest.starts_with("outro ")
+                || rest.starts_with("outra ");
+            let cleaned = app_index::strip_leading_articles(
+                rest.strip_prefix("outro ")
+                    .or_else(|| rest.strip_prefix("outra "))
+                    .unwrap_or(rest),
+            );
+            if cleaned.len() >= 2 && cleaned.split_whitespace().count() <= 5 {
+                return Some((cleaned.to_string(), force_new));
+            }
+        }
+    }
+    None
+}
+
+fn extract_compound_app_query(norm: &str) -> Option<(String, bool)> {
+    let head = app_index::cut_before_followup(norm);
+    parse_open_intent(head).or_else(|| parse_focus_intent(head).map(|q| (q, false)))
+}
+
+fn has_word(text: &str, target: &str) -> bool {
+    text.split(|c: char| !c.is_alphanumeric())
+        .any(|w| w == target)
+}
+
+fn run_instant_hotkey(keys: &[&str], repeat: usize, guard: &SafetyGuard, ok_msg: &str) -> String {
+    let key_vec: Vec<String> = keys.iter().map(|k| (*k).to_string()).collect();
+    for _ in 0..repeat {
+        if let Err(e) = control::execute_action(
+            &DesktopAction::Hotkey {
+                keys: key_vec.clone(),
+            },
+            guard,
+            None,
+            None,
+        ) {
+            return format!("Não consegui executar o comando: {e}");
+        }
+    }
+    ok_msg.to_string()
 }
 
 #[cfg(test)]
@@ -257,5 +388,38 @@ mod tests {
         let guard = SafetyGuard::default();
         assert!(try_execute_instant("abre o bloco de notas e escreve oi", &guard).is_none());
         assert!(try_execute_instant("pesquise passagem para o Rio", &guard).is_none());
+        assert!(try_execute_instant("explica o que é mutação genética", &guard).is_none());
+    }
+
+    #[test]
+    fn parses_open_focus_compound_and_alias_intents() {
+        assert_eq!(
+            parse_open_intent("abre o discord"),
+            Some(("discord".into(), false))
+        );
+        assert_eq!(
+            parse_open_intent("abre um novo bloco de notas"),
+            Some(("bloco de notas".into(), true))
+        );
+        assert_eq!(
+            parse_open_intent("por favor abre o visual studio code"),
+            Some(("visual studio code".into(), false))
+        );
+        assert_eq!(
+            parse_focus_intent("vai pro spotify"),
+            Some("spotify".into())
+        );
+        assert_eq!(
+            parse_focus_intent("foca na janela do excel"),
+            Some("janela do excel".into())
+        );
+        assert_eq!(
+            extract_compound_app_query("abre o spotify e coloca rock"),
+            Some(("spotify".into(), false))
+        );
+        assert_eq!(
+            parse_alias_command("chama o visual studio code de codigo"),
+            Some(("visual studio code".into(), "codigo".into()))
+        );
     }
 }

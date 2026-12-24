@@ -8,7 +8,7 @@ use std::path::Path;
 pub async fn invoke(
     binary: &Path,
     prompt: &str,
-    _image_path: &Path,
+    _image_path: Option<&Path>,
     guard: &SafetyGuard,
 ) -> Result<String> {
     let args = vec!["-p".to_string(), "".to_string()];

@@ -1,8 +1,8 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
     mpsc::{self, Sender},
 };
 use std::time::{Duration, Instant};
@@ -47,19 +47,46 @@ impl VoiceProfile {
 }
 
 enum SpeakerCmd {
-    Speak(String),
+    Speak(String, u64),
     Stop,
+}
+
+struct PendingSpeakGuard<'a> {
+    pending: &'a AtomicUsize,
+    tts_speaking: &'a AtomicBool,
+}
+
+impl Drop for PendingSpeakGuard<'_> {
+    fn drop(&mut self) {
+        let prev = self.pending.fetch_sub(1, Ordering::SeqCst);
+        if prev <= 1 {
+            self.tts_speaking.store(false, Ordering::SeqCst);
+            if self.pending.load(Ordering::SeqCst) > 0 {
+                self.tts_speaking.store(true, Ordering::SeqCst);
+            }
+        }
+    }
+}
+
+/// Process-scoped temporary MP3 path so concurrent/restarting instances never collide.
+pub fn temp_mp3_path() -> PathBuf {
+    std::env::temp_dir().join(format!("skycraft_tts_{}.mp3", std::process::id()))
+}
+
+fn is_cancelled(epoch: &AtomicU64, cmd_epoch: u64) -> bool {
+    epoch.load(Ordering::SeqCst) != cmd_epoch
 }
 
 /// Natural Brazilian Portuguese neural TTS (`edge-tts` + native Win32 MCI MP3 playback)
 /// with automatic offline fallback to Windows SAPI (*Microsoft Maria*).
-/// Supports instant `< 1ms` stop and anti-echo `tts_speaking` lock.
+/// Supports generation-based instant stop (cancelling queued speeches) and race-free anti-echo lock.
 #[derive(Clone)]
 pub struct VoiceSpeaker {
     tx: Sender<SpeakerCmd>,
     enabled: Arc<AtomicBool>,
     tts_speaking: Arc<AtomicBool>,
-    interrupt: Arc<AtomicBool>,
+    epoch: Arc<AtomicU64>,
+    pending_speaks: Arc<AtomicUsize>,
     profile: Arc<Mutex<VoiceProfile>>,
 }
 
@@ -68,8 +95,10 @@ impl VoiceSpeaker {
         let (tx, rx) = mpsc::channel::<SpeakerCmd>();
         let enabled_bg = enabled.clone();
         let tts_speaking_bg = tts_speaking.clone();
-        let interrupt = Arc::new(AtomicBool::new(false));
-        let interrupt_bg = interrupt.clone();
+        let epoch = Arc::new(AtomicU64::new(0));
+        let epoch_bg = epoch.clone();
+        let pending_speaks = Arc::new(AtomicUsize::new(0));
+        let pending_bg = pending_speaks.clone();
         let default_profile = if which::which("edge-tts").is_ok() {
             VoiceProfile::FranciscaNeural
         } else {
@@ -92,29 +121,39 @@ impl VoiceSpeaker {
             }
 
             let edge_bin = which::which("edge-tts").ok();
-            let mp3_path = std::env::temp_dir().join("skycraft_tts.mp3");
+            let mp3_path = temp_mp3_path();
 
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     SpeakerCmd::Stop => {
                         mci_close();
+                        let _ = std::fs::remove_file(&mp3_path);
                         if let Some(ref mut engine) = sapi {
                             let _ = engine.stop();
                         }
-                        tts_speaking_bg.store(false, Ordering::SeqCst);
-                    }
-                    SpeakerCmd::Speak(text) => {
-                        if !enabled_bg.load(Ordering::Relaxed) {
+                        if pending_bg.load(Ordering::SeqCst) == 0 {
                             tts_speaking_bg.store(false, Ordering::SeqCst);
+                            if pending_bg.load(Ordering::SeqCst) > 0 {
+                                tts_speaking_bg.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    SpeakerCmd::Speak(text, cmd_epoch) => {
+                        let _pending_guard = PendingSpeakGuard {
+                            pending: &pending_bg,
+                            tts_speaking: &tts_speaking_bg,
+                        };
+
+                        if is_cancelled(&epoch_bg, cmd_epoch)
+                            || !enabled_bg.load(Ordering::Relaxed)
+                        {
                             continue;
                         }
                         let clean = sanitize_for_speech(&text);
                         if clean.is_empty() {
-                            tts_speaking_bg.store(false, Ordering::SeqCst);
                             continue;
                         }
 
-                        interrupt_bg.store(false, Ordering::SeqCst);
                         tts_speaking_bg.store(true, Ordering::SeqCst);
 
                         let selected = *profile_bg.lock().unwrap_or_else(|e| e.into_inner());
@@ -126,7 +165,8 @@ impl VoiceSpeaker {
                                 voice_id,
                                 &clean,
                                 &mp3_path,
-                                &interrupt_bg,
+                                &epoch_bg,
+                                cmd_epoch,
                             )
                         } else {
                             false
@@ -134,14 +174,14 @@ impl VoiceSpeaker {
 
                         // Fallback cleanly to offline Microsoft Maria if neural unavailable/offline
                         if !played_neural
-                            && !interrupt_bg.load(Ordering::Relaxed)
+                            && !is_cancelled(&epoch_bg, cmd_epoch)
                             && let Some(ref mut engine) = sapi
                         {
                             let _ = engine.speak(&clean, true);
                             let start = Instant::now();
                             std::thread::sleep(Duration::from_millis(100));
-                            while start.elapsed() < Duration::from_secs(20) {
-                                if interrupt_bg.load(Ordering::Relaxed) {
+                            while start.elapsed() < Duration::from_secs(35) {
+                                if is_cancelled(&epoch_bg, cmd_epoch) {
                                     let _ = engine.stop();
                                     break;
                                 }
@@ -150,12 +190,14 @@ impl VoiceSpeaker {
                                     _ => break,
                                 }
                             }
+                            if matches!(engine.is_speaking(), Ok(true)) {
+                                let _ = engine.stop();
+                            }
                         }
 
-                        if !interrupt_bg.load(Ordering::Relaxed) {
+                        if !is_cancelled(&epoch_bg, cmd_epoch) {
                             std::thread::sleep(Duration::from_millis(360));
                         }
-                        tts_speaking_bg.store(false, Ordering::SeqCst);
                     }
                 }
             }
@@ -165,7 +207,8 @@ impl VoiceSpeaker {
             tx,
             enabled,
             tts_speaking,
-            interrupt,
+            epoch,
+            pending_speaks,
             profile,
         }
     }
@@ -184,17 +227,25 @@ impl VoiceSpeaker {
         if self.enabled.load(Ordering::Relaxed) {
             let raw = text.into();
             if !sanitize_for_speech(&raw).is_empty() {
+                let cmd_epoch = self.epoch.load(Ordering::SeqCst);
+                self.pending_speaks.fetch_add(1, Ordering::SeqCst);
                 // Lock mic synchronously BEFORE enqueueing so set_listening_state() never races
                 self.tts_speaking.store(true, Ordering::SeqCst);
-                let _ = self.tx.send(SpeakerCmd::Speak(raw));
+                if self.tx.send(SpeakerCmd::Speak(raw, cmd_epoch)).is_err() {
+                    let prev = self.pending_speaks.fetch_sub(1, Ordering::SeqCst);
+                    if prev <= 1 {
+                        self.tts_speaking.store(false, Ordering::SeqCst);
+                    }
+                }
             }
         }
     }
 
     pub fn stop(&self) {
-        self.interrupt.store(true, Ordering::SeqCst);
+        // Increment epoch so ALL currently playing AND queued Speak commands are discarded
+        self.epoch.fetch_add(1, Ordering::SeqCst);
         // Do NOT call `mci_close()` from UI thread (Win32 MCI is thread-affine);
-        // the speaker thread checks `interrupt` every 40ms and closes `skytts` on its own thread.
+        // the speaker thread checks `epoch` every 40-50ms and closes `skytts` on its own thread.
         let _ = self.tx.send(SpeakerCmd::Stop);
     }
 }
@@ -204,7 +255,8 @@ fn synthesize_and_play_neural(
     voice_id: &str,
     text: &str,
     mp3_path: &Path,
-    interrupt: &AtomicBool,
+    epoch: &AtomicU64,
+    cmd_epoch: u64,
 ) -> bool {
     mci_close();
     let _ = std::fs::remove_file(mp3_path);
@@ -230,9 +282,10 @@ fn synthesize_and_play_neural(
     let synth_start = Instant::now();
     let mut synth_ok = false;
     while synth_start.elapsed() < Duration::from_secs(6) {
-        if interrupt.load(Ordering::Relaxed) {
+        if is_cancelled(epoch, cmd_epoch) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = std::fs::remove_file(mp3_path);
             return true;
         }
         match child.try_wait() {
@@ -248,10 +301,12 @@ fn synthesize_and_play_neural(
     if !synth_ok {
         let _ = child.kill();
         let _ = child.wait();
+        let _ = std::fs::remove_file(mp3_path);
         return false;
     }
 
-    if interrupt.load(Ordering::Relaxed) {
+    if is_cancelled(epoch, cmd_epoch) {
+        let _ = std::fs::remove_file(mp3_path);
         return true;
     }
 
@@ -260,18 +315,21 @@ fn synthesize_and_play_neural(
         mp3_path.display()
     );
     if !mci_exec(&open_cmd) {
+        let _ = std::fs::remove_file(mp3_path);
         return false;
     }
     if !mci_exec("play skytts") {
         mci_close();
+        let _ = std::fs::remove_file(mp3_path);
         return false;
     }
 
     let start = Instant::now();
     std::thread::sleep(Duration::from_millis(80));
-    while start.elapsed() < Duration::from_secs(30) {
-        if interrupt.load(Ordering::Relaxed) {
+    while start.elapsed() < Duration::from_secs(35) {
+        if is_cancelled(epoch, cmd_epoch) {
             mci_close();
+            let _ = std::fs::remove_file(mp3_path);
             return true;
         }
         if !mci_is_playing() {
@@ -280,6 +338,7 @@ fn synthesize_and_play_neural(
         std::thread::sleep(Duration::from_millis(50));
     }
     mci_close();
+    let _ = std::fs::remove_file(mp3_path);
     true
 }
 
@@ -353,5 +412,38 @@ mod tests {
         let clean = sanitize_for_speech(&long);
         assert!(clean.ends_with("..."));
         assert!(clean.chars().count() <= 423);
+    }
+
+    #[test]
+    fn pending_speak_guard_keeps_anti_echo_locked_until_queue_drains() {
+        let pending = AtomicUsize::new(2);
+        let tts_speaking = AtomicBool::new(true);
+        {
+            let _g1 = PendingSpeakGuard {
+                pending: &pending,
+                tts_speaking: &tts_speaking,
+            };
+        }
+        // Still 1 pending speak -> anti-echo MUST remain locked
+        assert!(tts_speaking.load(Ordering::SeqCst));
+        assert_eq!(pending.load(Ordering::SeqCst), 1);
+
+        {
+            let _g2 = PendingSpeakGuard {
+                pending: &pending,
+                tts_speaking: &tts_speaking,
+            };
+        }
+        assert!(!tts_speaking.load(Ordering::SeqCst));
+        assert_eq!(pending.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn epoch_cancellation_invalidates_older_commands() {
+        let epoch = AtomicU64::new(3);
+        assert!(!is_cancelled(&epoch, 3));
+        epoch.fetch_add(1, Ordering::SeqCst);
+        assert!(is_cancelled(&epoch, 3));
+        assert!(!is_cancelled(&epoch, 4));
     }
 }
