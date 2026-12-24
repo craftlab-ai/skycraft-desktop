@@ -33,23 +33,20 @@ Documento vivo do projeto **Skycraft** (agente desktop 100% Rust + `egui`, estil
 
 ---
 
-## 3. Pontos Críticos para Não Esquecer (Próximas Fases)
+## 3. Evoluções Críticas — Paridade OpenAI Sky/Skydive & Freefall (Issues `#10`–`#21`)
 
-> [!IMPORTANT]
-> Mantenha estes itens no radar para as próximas evoluções do Skycraft:
-
-1. **VAD Neural (Silero VAD em ONNX) + `melfilters.bytes` oficial da OpenAI**
-   - *Por quê é crítico:* O VAD por energia adaptativa já ajuda bastante, mas em ambientes com TV/música um VAD neural (Silero) distingue voz humana de barulho com 98% de precisão. Embutir o `melfilters.bytes` oficial também melhora a precisão do Whisper em palavras curtas em português.
-2. **Barge-in 100% por voz ("Para!" enquanto fala)**
-   - *Por quê é crítico:* Hoje o microfone pausa durante o TTS para evitar eco em caixas de som. Com cancelamento de eco (AEC / fone de ouvido), você poderá interromper a bolinha falando *"para"* no meio da frase.
-3. **Arquitetura Dividida (*Fast Model* + *Planner*)**
-   - *Por quê é crítico:* Usar `gemini-4-hydrogen-low` para triagem rápida/conversa e `gemini-4-hydrogen-medium` (ou `gemini-4-neon-medium`) apenas para ações visuais complexas reduz latência e economiza cota.
-4. **Visão Real via Set-of-Marks (SoM) em Apps Web/Electron**
-   - *Por quê é crítico:* Apps como Chrome, WhatsApp Web e Discord nem sempre expõem todos os botões no Windows UI Automation. Desenhar etiquetas numéricas leves sobre áreas clicáveis no frame enviado à IA aumenta muito a precisão dos cliques.
-5. **Modo Servidor MCP no próprio `skycraft.exe`**
-   - *Por quê é crítico:* Igual ao Freefall, permitir que `agy`, Claude Code ou Codex chamem o `skycraft` diretamente como servidor MCP de controle de tela.
-6. **System Tray + Iniciar com o Windows**
-   - *Por quê é crítico:* Ícone na bandeja do relógio para gerenciar a bolinha sem ocupar a barra de tarefas e opção de auto-start no login do Windows.
+- [x] **Modo Guia com Anotações na Tela (`#10`)** — `src/screen_overlay.rs`: `AnnotateBox`, `AnnotateArrow`, `AnnotateLabel` e `ClearAnnotations` em overlay Win32 *click-through* (`WDA_EXCLUDEFROMCAPTURE`).
+- [x] **Entrada Híbrida Voz + Texto — Quick Command Bar (`#11`)** — `src/ui.rs`, `src/main.rs`: barra retrátil via `Alt+Shift+Space` / menu / bandeja, integrada a comandos instantâneos e *Mid-Task Steering*.
+- [x] **System Tray + Iniciar com o Windows (`#12`)** — `src/tray.rs`: ícone nativo `Shell_NotifyIconW` na bandeja do relógio + toggle `HKCU\...\Run`.
+- [x] **Mid-Task Steering + Voice Barge-in (`#13`)** — `src/agent.rs` (`SteeringQueue`), `src/voice/mic.rs`, `src/ui.rs`: modo fone de ouvido para interromper (`"para"`) ou redirecionar tarefas ao vivo sem perder contexto.
+- [x] **VAD Espectral de Banda Vocal + `melfilters.bytes` oficial (`#14`)** — `src/voice/mic.rs` (classificador Goertzel 300–3400 Hz + ZCR) e `src/voice/whisper.rs` (`load_official_mel_filters` / `parse_mel_filters_bytes` 80 e 128 bandas com fallback Slaney exato).
+- [x] **Ring Buffer Contínuo de Tela *Change-Gated* (`#15`)** — `src/capture.rs` (`ScreenRingBuffer`): captura incremental estritamente *fail-closed* em background com resumo temporal e cache `< 1 ms` no passo 1.
+- [x] **Execução Incremental de Ações em Streaming (`#16`)** — `src/providers/mod.rs` (`StreamingActionExtractor`) + `src/providers/antigravity.rs`: despacha ações seguras conforme chegam no stream, pausando em risco ou `needs_confirmation`.
+- [x] **Modo Servidor MCP no próprio `skycraft.exe` (`#17`)** — `src/mcp.rs` + `skycraft mcp` em `src/main.rs`: servidor JSON-RPC 2.0 sobre `stdio` expondo 6 ferramentas seguras.
+- [x] **Visão Set-of-Marks (SoM) para Apps Web/Electron (`#18`)** — `src/som.rs` + `src/capture.rs`: badges `[1]..[N]` desenhados apenas no JPEG mascarado (pulando campos `IsPassword`) e ação `SomClick` validada pelo `SafetyGuard`.
+- [x] **Modelos 100% Locais / OpenAI-Compatible (`#19`)** — `src/providers/ollama.rs`: suporte a Ollama (`/api/chat`) e LM Studio (`/v1/chat/completions`) sem custo de API.
+- [x] **Arquitetura Dividida *Fast Model + Planner* (`#20`)** — `src/providers/antigravity.rs` (`select_model_for_turn`): `HydrogenLow` para conversa/triagem, `HydrogenMedium` para visão e escalonamento automático para `NeonMedium` em tarefas longas ou sem mudança visual.
+- [x] **Comandos Contextuais Instantâneos (`#21`)** — `src/fast_commands.rs`: trava `BROWSER_ONLY` por executável em foco (`win_hooks::foreground_process_name`) e replay `"de novo"` / `"desce mais"` / `"sobe mais"` (TTL 15 s).
 
 ---
 
