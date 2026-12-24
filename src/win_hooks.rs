@@ -6,7 +6,15 @@ use std::sync::{
     atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering},
 };
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use windows_sys::Win32::Foundation::{BOOL, CloseHandle, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{
+    BOOL, CloseHandle, GlobalFree, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows_sys::Win32::System::DataExchange::{
+    CloseClipboard, EmptyClipboard, GetClipboardData, OpenClipboard, SetClipboardData,
+};
+use windows_sys::Win32::System::Memory::{
+    GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock,
+};
 use windows_sys::Win32::System::Threading::{
     OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -18,12 +26,15 @@ use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, EnumWindows, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
-    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsWindowVisible, KBDLLHOOKSTRUCT, MSG,
-    MSLLHOOKSTRUCT,
-    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN,
-    WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_RBUTTONDOWN, WM_SYSKEYDOWN,
+    GetWindowRect, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindowVisible,
+    KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SetWindowDisplayAffinity, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE,
+    WM_RBUTTONDOWN, WM_SYSKEYDOWN,
 };
+
+const WDA_EXCLUDEFROMCAPTURE: u32 = 0x0000_0011;
+const CF_UNICODETEXT: u32 = 13;
 
 /// Unique signature stamped into `dwExtraInfo` of every agent-injected Win32 input event,
 /// allowing our global low-level hooks to distinguish agent actions from real human input.
@@ -205,7 +216,7 @@ pub fn foreground_process_name() -> Option<String> {
 pub fn visible_window_titles() -> Vec<String> {
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
-            if IsWindowVisible(hwnd) == 0 {
+            if IsWindowVisible(hwnd) == 0 || IsIconic(hwnd) != 0 {
                 return 1;
             }
             let mut rect: RECT = std::mem::zeroed();
@@ -393,5 +404,121 @@ fn to_abs_virtual_coords(x: i32, y: i32) -> (i32, i32) {
         let nx = ((((x - vx) as f64 + 0.5) * 65535.0) / vw as f64).round() as i32;
         let ny = ((((y - vy) as f64 + 0.5) * 65535.0) / vh as f64).round() as i32;
         (nx.clamp(0, 65535), ny.clamp(0, 65535))
+    }
+}
+
+/// Marks all top-level windows belonging to the current Skycraft process with
+/// `WDA_EXCLUDEFROMCAPTURE` so the floating orb never obscures buttons in AI screenshots.
+/// Returns `true` if at least one Skycraft window was found and updated.
+pub fn exclude_own_windows_from_capture() -> bool {
+    struct Ctx {
+        pid: u32,
+        applied: bool,
+    }
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam as *mut Ctx);
+            let mut win_pid: u32 = 0;
+            GetWindowThreadProcessId(hwnd, &mut win_pid);
+            if win_pid == ctx.pid
+                && IsWindowVisible(hwnd) != 0
+                && SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE) != 0
+            {
+                ctx.applied = true;
+            }
+        }
+        1
+    }
+
+    let mut ctx = Ctx {
+        pid: std::process::id(),
+        applied: false,
+    };
+    unsafe {
+        EnumWindows(Some(enum_proc), (&mut ctx as *mut Ctx) as LPARAM);
+    }
+    ctx.applied
+}
+
+/// Writes UTF-16 text into the Windows clipboard and returns the previous Unicode clipboard
+/// string (if any) so callers can restore it right after pasting (`Ctrl+V`).
+pub fn swap_clipboard_unicode(text: &str) -> Result<Option<String>> {
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) == 0 {
+            return Err(anyhow!("Falha ao abrir clipboard do Windows"));
+        }
+
+        let prev = read_clipboard_unicode_locked();
+        if EmptyClipboard() == 0 {
+            CloseClipboard();
+            return Err(anyhow!("Falha ao limpar clipboard do Windows"));
+        }
+
+        if let Err(e) = write_clipboard_unicode_locked(text) {
+            CloseClipboard();
+            return Err(e);
+        }
+
+        CloseClipboard();
+        Ok(prev)
+    }
+}
+
+/// Best-effort restoration of the user's previous clipboard text after an agent paste.
+pub fn restore_clipboard_unicode(prev: Option<String>) {
+    let Some(text) = prev else {
+        return;
+    };
+    unsafe {
+        if OpenClipboard(std::ptr::null_mut()) != 0 {
+            if EmptyClipboard() != 0 {
+                let _ = write_clipboard_unicode_locked(&text);
+            }
+            CloseClipboard();
+        }
+    }
+}
+
+unsafe fn read_clipboard_unicode_locked() -> Option<String> {
+    unsafe {
+        let handle = GetClipboardData(CF_UNICODETEXT);
+        if handle.is_null() {
+            return None;
+        }
+        let ptr = GlobalLock(handle) as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while len < 1_000_000 && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let text = String::from_utf16_lossy(slice);
+        GlobalUnlock(handle);
+        Some(text)
+    }
+}
+
+unsafe fn write_clipboard_unicode_locked(text: &str) -> Result<()> {
+    unsafe {
+        let utf16: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
+        let bytes = utf16.len() * std::mem::size_of::<u16>();
+        let hmem = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if hmem.is_null() {
+            return Err(anyhow!("Falha ao alocar memória para clipboard"));
+        }
+        let dst = GlobalLock(hmem) as *mut u16;
+        if dst.is_null() {
+            GlobalFree(hmem);
+            return Err(anyhow!("Falha ao travar memória do clipboard"));
+        }
+        std::ptr::copy_nonoverlapping(utf16.as_ptr(), dst, utf16.len());
+        GlobalUnlock(hmem);
+        if SetClipboardData(CF_UNICODETEXT, hmem).is_null() {
+            GlobalFree(hmem);
+            return Err(anyhow!("Falha ao gravar texto Unicode no clipboard"));
+        }
+        Ok(())
     }
 }

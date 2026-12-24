@@ -136,6 +136,7 @@ pub fn build_request_body(
             json!({
                 "model": model,
                 "stream": false,
+                "format": "json",
                 "messages": [msg],
                 "options": {
                     "temperature": 0.1

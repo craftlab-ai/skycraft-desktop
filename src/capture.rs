@@ -22,6 +22,12 @@ pub struct CapturedFrame {
     pub path: PathBuf,
     pub screen_width: u32,
     pub screen_height: u32,
+    /// Actual pixel dimensions of the saved JPEG (may be scaled down to `MAX_EDGE`).
+    pub image_width: u32,
+    pub image_height: u32,
+    /// Virtual desktop origin of the captured monitor (can be non-zero in multi-monitor setups).
+    pub monitor_x: i32,
+    pub monitor_y: i32,
     /// Dense 256x160 luminance fingerprint for post-action change detection (catches even 1 typed char).
     pub luma_grid: Vec<u8>,
 }
@@ -92,6 +98,8 @@ pub fn capture_primary_screen_with_som(
         SomOverlayResult::default()
     };
 
+    let image_width = rgb.width();
+    let image_height = rgb.height();
     let path = std::env::temp_dir().join("skycraft_frame.jpg");
     rgb.save_with_format(&path, image::ImageFormat::Jpeg)
         .with_context(|| format!("Falha ao salvar frame em {}", path.display()))?;
@@ -101,6 +109,10 @@ pub fn capture_primary_screen_with_som(
             path,
             screen_width,
             screen_height,
+            image_width,
+            image_height,
+            monitor_x,
+            monitor_y,
             luma_grid,
         },
         som_result,
@@ -114,6 +126,10 @@ pub struct RingFrame {
     pub active_window: String,
     pub screen_width: u32,
     pub screen_height: u32,
+    pub image_width: u32,
+    pub image_height: u32,
+    pub monitor_x: i32,
+    pub monitor_y: i32,
     pub luma_grid: Vec<u8>,
     pub jpeg_bytes: Vec<u8>,
     pub masked_passwords: usize,
@@ -167,6 +183,16 @@ impl ScreenRingBuffer {
         max_age: Duration,
         expected_window: &str,
     ) -> Option<CapturedFrame> {
+        let path = std::env::temp_dir().join("skycraft_frame.jpg");
+        self.materialize_if_fresh_to(max_age, expected_window, path)
+    }
+
+    fn materialize_if_fresh_to(
+        &self,
+        max_age: Duration,
+        expected_window: &str,
+        path: PathBuf,
+    ) -> Option<CapturedFrame> {
         let frame = {
             let q = self.frames.lock().unwrap_or_else(|e| e.into_inner());
             let last = q.back()?;
@@ -175,12 +201,15 @@ impl ScreenRingBuffer {
             }
             last.clone()
         };
-        let path = std::env::temp_dir().join("skycraft_frame.jpg");
         std::fs::write(&path, &frame.jpeg_bytes).ok()?;
         Some(CapturedFrame {
             path,
             screen_width: frame.screen_width,
             screen_height: frame.screen_height,
+            image_width: frame.image_width,
+            image_height: frame.image_height,
+            monitor_x: frame.monitor_x,
+            monitor_y: frame.monitor_y,
             luma_grid: frame.luma_grid,
         })
     }
@@ -271,6 +300,8 @@ fn capture_masked_ring_frame(guard: &SafetyGuard) -> Option<RingFrame> {
         .collect();
     mask_password_rects(&mut rgb, screen_width, screen_height, &relative_rects);
 
+    let image_width = rgb.width();
+    let image_height = rgb.height();
     let mut jpeg_bytes = Vec::new();
     let dyn_masked = image::DynamicImage::ImageRgb8(rgb);
     if dyn_masked
@@ -285,6 +316,10 @@ fn capture_masked_ring_frame(guard: &SafetyGuard) -> Option<RingFrame> {
         active_window: ui_snap.active_window,
         screen_width,
         screen_height,
+        image_width,
+        image_height,
+        monitor_x,
+        monitor_y,
         luma_grid,
         jpeg_bytes,
         masked_passwords: ui_snap.password_rects.len(),
@@ -418,6 +453,10 @@ mod tests {
             active_window: title.into(),
             screen_width: 1920,
             screen_height: 1080,
+            image_width: 1280,
+            image_height: 720,
+            monitor_x: 0,
+            monitor_y: 0,
             luma_grid: vec![luma; 64],
             jpeg_bytes: vec![1, 2, 3],
             masked_passwords: 0,
@@ -432,12 +471,18 @@ mod tests {
         // Capacity strictly bounded to 2
         assert_eq!(ring.len(), 2);
         assert!(ring.recent_change_summary().unwrap().contains("VS Code"));
+        let test_path = std::env::temp_dir().join(format!(
+            "skycraft_ring_test_{}.jpg",
+            std::process::id()
+        ));
+        let materialized = ring
+            .materialize_if_fresh_to(Duration::from_secs(5), "VS Code", test_path.clone())
+            .expect("should materialize fresh matching frame");
+        assert_eq!(materialized.image_width, 1280);
+        assert_eq!(materialized.image_height, 720);
+        let _ = std::fs::remove_file(&test_path);
         assert!(
-            ring.materialize_if_fresh(Duration::from_secs(5), "VS Code")
-                .is_some()
-        );
-        assert!(
-            ring.materialize_if_fresh(Duration::from_secs(5), "Other")
+            ring.materialize_if_fresh_to(Duration::from_secs(5), "Other", test_path)
                 .is_none()
         );
     }

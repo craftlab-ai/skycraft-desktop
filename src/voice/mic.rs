@@ -13,19 +13,24 @@ use std::time::{Duration, Instant};
 /// then either confirms in 0ms (`ConfirmEarly`) or sends full audio (`Final`) if speech resumed.
 pub enum MicUtterance {
     Early(Vec<f32>),
-    ConfirmEarly,
+    ConfirmEarly(Vec<f32>),
     Final(Vec<f32>),
 }
 
+/// Real-time smoothed RMS level of the Windows default audio output (WASAPI loopback)
+/// so YouTube videos / music / TTS playback automatically raise the mic echo threshold.
+static SPEAKER_OUT_RMS_BITS: AtomicU32 = AtomicU32::new(0);
+
 /// Continuously listens to the default Windows microphone via WASAPI (`cpal`).
 /// Features:
-/// - Anti-echo lock while TTS speaks
-/// - 300ms pre-roll ring buffer (never clips the first syllable)
+/// - Anti-echo lock while TTS speaks + WASAPI loopback adaptive echo suppression (YouTube/music)
+/// - 400ms pre-roll ring buffer (never clips the first syllable)
 /// - Adaptive ambient noise floor + Noise Escape (constant fan/cooler noise never hangs VAD)
 /// - Digital silence pre-filter (< -54 dBFS)
-/// - EarlyTranscriber speculative trigger at 250ms silence
+/// - EarlyTranscriber speculative trigger
 pub struct MicListener {
     _stream: cpal::Stream,
+    _loopback_stream: Option<cpal::Stream>,
 }
 
 impl MicListener {
@@ -49,7 +54,7 @@ impl MicListener {
         let channels = config.channels() as usize;
 
         let mut speech_buf: Vec<f32> = Vec::with_capacity(sample_rate as usize * 15);
-        let pre_roll_cap = ((sample_rate as usize) * 300) / 1000;
+        let pre_roll_cap = ((sample_rate as usize) * 400) / 1000;
         let mut pre_roll: VecDeque<f32> = VecDeque::with_capacity(pre_roll_cap + 1024);
         let mut vad = VadState::new();
 
@@ -148,8 +153,91 @@ impl MicListener {
             .play()
             .map_err(|e| anyhow!("Falha ao iniciar captura do microfone: {e}"))?;
 
-        Ok(Self { _stream: stream })
+        let loopback_stream = start_wasapi_loopback_monitor(&host);
+
+        Ok(Self {
+            _stream: stream,
+            _loopback_stream: loopback_stream,
+        })
     }
+}
+
+/// Starts a lightweight WASAPI loopback input stream on the default Windows audio output device
+/// to measure system playback RMS (YouTube, music, TTS) for adaptive echo suppression.
+fn start_wasapi_loopback_monitor(host: &cpal::Host) -> Option<cpal::Stream> {
+    let out_dev = host.default_output_device()?;
+    let cfg = out_dev.default_output_config().ok()?;
+    let update_rms = |rms: f32| {
+        let prev = f32::from_bits(SPEAKER_OUT_RMS_BITS.load(Ordering::Relaxed));
+        // Fast attack (catch sudden video/music bursts), smooth release (cover room reverb tail)
+        let next = if rms > prev {
+            rms
+        } else {
+            prev * 0.82 + rms * 0.18
+        };
+        SPEAKER_OUT_RMS_BITS.store(next.to_bits(), Ordering::Relaxed);
+    };
+
+    let stream = match cfg.sample_format() {
+        cpal::SampleFormat::F32 => out_dev
+            .build_input_stream(
+                &cfg.into(),
+                move |data: &[f32], _| {
+                    if !data.is_empty() {
+                        let sum_sq: f32 = data.iter().map(|&s| s * s).sum();
+                        update_rms((sum_sq / data.len() as f32).sqrt());
+                    }
+                },
+                |_| {
+                    SPEAKER_OUT_RMS_BITS.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                },
+                None,
+            )
+            .ok()?,
+        cpal::SampleFormat::I16 => out_dev
+            .build_input_stream(
+                &cfg.into(),
+                move |data: &[i16], _| {
+                    if !data.is_empty() {
+                        let sum_sq: f32 = data
+                            .iter()
+                            .map(|&s| {
+                                let v = s as f32 / i16::MAX as f32;
+                                v * v
+                            })
+                            .sum();
+                        update_rms((sum_sq / data.len() as f32).sqrt());
+                    }
+                },
+                |_| {
+                    SPEAKER_OUT_RMS_BITS.store(0.0_f32.to_bits(), Ordering::Relaxed);
+                },
+                None,
+            )
+            .ok()?,
+        _ => return None,
+    };
+    stream.play().ok()?;
+    Some(stream)
+}
+
+/// Computes effective VAD threshold combining ambient noise floor, TTS barge-in guard,
+/// and WASAPI loopback speaker energy (suppressing YouTube/music bleed into the mic).
+fn effective_echo_threshold(base_threshold: f32, tts_active: bool, speaker_rms: f32) -> f32 {
+    let mut thr = if tts_active {
+        (base_threshold * 1.45).max(0.022)
+    } else {
+        base_threshold
+    };
+    if speaker_rms > 0.012 {
+        let echo_guard = if tts_active {
+            (speaker_rms * 0.70).min(0.22)
+        } else {
+            (speaker_rms * 0.45).min(0.16)
+        };
+        thr = thr.max(echo_guard);
+    }
+    thr
 }
 
 struct VadState {
@@ -170,7 +258,7 @@ impl VadState {
         let now = Instant::now();
         Self {
             is_speaking: false,
-            noise_floor: 0.008,
+            noise_floor: 0.005,
             peak_rms: 0.0,
             steady_noise_since: None,
             steady_ref_rms: 0.0,
@@ -219,45 +307,38 @@ fn process_samples(
         return;
     }
 
-    let ch = channels.max(1);
-    let mut mono = Vec::with_capacity(interleaved.len() / ch);
-    let mut sum_sq = 0.0_f32;
-
-    for frame in interleaved.chunks(ch) {
-        let s = frame.iter().copied().sum::<f32>() / ch as f32;
-        mono.push(s);
-        sum_sq += s * s;
-    }
+    let mono = downmix_and_remove_dc(interleaved, channels.max(1));
 
     let rms = if mono.is_empty() {
         0.0
     } else {
+        let sum_sq: f32 = mono.iter().map(|&s| s * s).sum();
         (sum_sq / mono.len() as f32).sqrt()
     };
 
-    if !vad.is_speaking {
-        vad.noise_floor = (vad.noise_floor * 0.96 + rms * 0.04).clamp(0.004, 0.04);
+    let prev_base_threshold = (vad.noise_floor * 2.15).max(0.0085);
+    if !vad.is_speaking && rms < prev_base_threshold * 1.15 {
+        // Asymmetric adaptive noise floor: drops fast in quiet rooms, rises slowly in ambient noise,
+        // and NEVER absorbs speech spikes above threshold.
+        let alpha = if rms < vad.noise_floor { 0.08 } else { 0.008 };
+        vad.noise_floor = (vad.noise_floor * (1.0 - alpha) + rms * alpha).clamp(0.0015, 0.025);
     }
-    let base_threshold = (vad.noise_floor * 2.6).max(0.016);
-    // During Headset Barge-in while TTS plays, require a stronger vocal signal (+45%) to prevent bleed
-    let dynamic_threshold = if tts_active {
-        (base_threshold * 1.45).max(0.028)
-    } else {
-        base_threshold
-    };
+    let base_threshold = (vad.noise_floor * 2.15).max(0.0085);
+    let speaker_rms = f32::from_bits(SPEAKER_OUT_RMS_BITS.load(Ordering::Relaxed));
+    let dynamic_threshold = effective_echo_threshold(base_threshold, tts_active, speaker_rms);
 
-    let visual_level = ((rms - vad.noise_floor).max(0.0) * 16.0).clamp(0.0, 1.0);
+    let visual_level = ((rms - vad.noise_floor).max(0.0) * 20.0).clamp(0.0, 1.0);
     mic_level_bits.store(visual_level.to_bits(), Ordering::Relaxed);
 
     let now = Instant::now();
-    let early_silence = Duration::from_millis(250);
-    let final_silence = Duration::from_millis(540);
-    let min_speech_dur = Duration::from_millis(350);
+    let early_silence = Duration::from_millis(500);
+    let final_silence = Duration::from_millis(820);
+    let min_speech_dur = Duration::from_millis(220);
     let max_speech_dur = Duration::from_secs(15);
 
-    // Spectral speech-band probability (300–3400Hz formants vs. hum/hiss + ZCR)
-    // Only reject opening a NEW utterance on clearly non-vocal stationary hum/hiss.
-    let spectral_ok = vad.is_speaking || speech_band_score(&mono, sample_rate) >= 0.22;
+    // Spectral speech-band probability (160–3400Hz vocal band vs. 50/60Hz AC hum & ultrasonic hiss).
+    // Only reject opening a NEW utterance on clearly non-vocal hum/hiss.
+    let spectral_ok = vad.is_speaking || speech_band_score(&mono, sample_rate) >= 0.16;
 
     if rms >= dynamic_threshold && spectral_ok {
         if !vad.is_speaking {
@@ -382,7 +463,12 @@ fn finalize_utterance(
     utterance_tx: &Sender<MicUtterance>,
 ) {
     if vad.early_sent {
-        let _ = utterance_tx.send(MicUtterance::ConfirmEarly);
+        let fallback_pcm = if !speech_buf.is_empty() && has_real_signal(speech_buf) {
+            resample_linear(speech_buf, sample_rate, 16_000)
+        } else {
+            Vec::new()
+        };
+        let _ = utterance_tx.send(MicUtterance::ConfirmEarly(fallback_pcm));
     } else if !speech_buf.is_empty() && has_real_signal(speech_buf) {
         let pcm_16k = resample_linear(speech_buf, sample_rate, 16_000);
         let _ = utterance_tx.send(MicUtterance::Final(pcm_16k));
@@ -391,54 +477,129 @@ fn finalize_utterance(
     vad.reset_utterance();
 }
 
-/// Goertzel single-frequency power estimator (O(N), zero allocations, real-time safe on audio thread).
+/// Phase-safe mono downmix + DC offset removal for Windows Realtek/USB mic arrays.
+/// Avoids the -6 dB drop when one stereo channel is silent and avoids phase cancellation.
+fn downmix_and_remove_dc(interleaved: &[f32], ch: usize) -> Vec<f32> {
+    let frames = interleaved.len() / ch;
+    if frames == 0 {
+        return Vec::new();
+    }
+    let mut mono = Vec::with_capacity(frames);
+    if ch == 1 {
+        mono.extend_from_slice(&interleaved[..frames]);
+    } else if ch == 2 {
+        let pairs = interleaved.as_chunks::<2>().0;
+        let mut e0 = 0.0_f32;
+        let mut e1 = 0.0_f32;
+        let mut dot = 0.0_f32;
+        for f in pairs {
+            e0 += f[0] * f[0];
+            e1 += f[1] * f[1];
+            dot += f[0] * f[1];
+        }
+        if e1 < e0 * 0.25 {
+            for f in pairs {
+                mono.push(f[0]);
+            }
+        } else if e0 < e1 * 0.25 {
+            for f in pairs {
+                mono.push(f[1]);
+            }
+        } else if dot < 0.0 {
+            let best = usize::from(e1 > e0);
+            for f in pairs {
+                mono.push(f[best]);
+            }
+        } else {
+            for f in pairs {
+                mono.push((f[0] + f[1]) * 0.5);
+            }
+        }
+    } else {
+        for f in interleaved.chunks_exact(ch) {
+            let s = f.iter().copied().sum::<f32>() / ch as f32;
+            mono.push(s);
+        }
+    }
+
+    let mean = mono.iter().copied().sum::<f32>() / mono.len() as f32;
+    if mean.abs() > 1e-6 {
+        for s in &mut mono {
+            *s -= mean;
+        }
+    }
+    mono
+}
+
+/// Windowed Goertzel single-frequency power estimator (Hann window prevents low-frequency leakage).
 fn goertzel_power(samples: &[f32], sample_rate: f32, target_hz: f32) -> f32 {
-    if samples.len() < 16 || target_hz <= 0.0 || target_hz >= sample_rate * 0.48 {
+    let n = samples.len();
+    if n < 16 || target_hz <= 0.0 || target_hz >= sample_rate * 0.48 {
         return 0.0;
     }
     let omega = 2.0 * std::f32::consts::PI * target_hz / sample_rate;
     let coeff = 2.0 * omega.cos();
+    let inv_n = 2.0 * std::f32::consts::PI / (n.saturating_sub(1).max(1) as f32);
     let mut s0;
     let mut s1 = 0.0_f32;
     let mut s2 = 0.0_f32;
-    for &x in samples {
-        s0 = x + coeff * s1 - s2;
+    for (i, &x) in samples.iter().enumerate() {
+        let hann = 0.5 * (1.0 - (inv_n * i as f32).cos());
+        s0 = x * hann + coeff * s1 - s2;
         s2 = s1;
         s1 = s0;
     }
     let power = s1 * s1 + s2 * s2 - coeff * s1 * s2;
-    (power / (samples.len() as f32)).max(0.0)
+    (power / (n as f32)).max(0.0)
 }
 
-/// Computes a `[0.0, 1.0]` speech-likelihood score combining Goertzel vocal-formant energy
-/// (300–3400 Hz) against low-frequency hum (60/120 Hz) and high-frequency hiss (5500/7000 Hz),
-/// plus zero-crossing-rate (ZCR) sanity bounds. Rejects AC hum, fan rumble, and crisp keyboard hiss.
+/// Computes a `[0.0, 1.0]` speech-likelihood score combining windowed Goertzel vocal-band energy
+/// (140–3000 Hz, including male F0 fundamentals and formants) against pure 50/60 Hz AC hum and
+/// high-frequency hiss (5800–7600 Hz), plus zero-crossing-rate (ZCR) sanity bounds.
 pub fn speech_band_score(samples: &[f32], sample_rate: u32) -> f32 {
     if samples.len() < 32 || sample_rate < 8_000 {
         return 1.0;
     }
-    // Check at most 512 samples for constant < 30 µs audio-thread latency
-    let slice = if samples.len() > 512 {
-        &samples[samples.len() - 512..]
+    // At 44.1/48 kHz a 512-sample chunk is only ~10.6ms (94 Hz bin width), which smears 60 Hz hum
+    // into male voice F0 (100-160 Hz). Cap analysis window at ~32ms (<= 1536 samples at 48 kHz)
+    // and remove DC so spectral separation stays accurate at all Windows WASAPI sample rates.
+    let max_win = ((sample_rate as usize) * 32 / 1000).clamp(256, 1536);
+    let raw_slice = if samples.len() > max_win {
+        &samples[samples.len() - max_win..]
     } else {
         samples
     };
     let sr = sample_rate as f32;
+    let window_ms = (raw_slice.len() as f32 * 1000.0) / sr;
 
-    // Constant DC / synthetic flat signals have 0 ZCR and no spectral oscillation
     let mut zero_crossings = 0usize;
-    for w in slice.windows(2) {
+    for w in raw_slice.windows(2) {
         if (w[0] >= 0.0 && w[1] < 0.0) || (w[0] < 0.0 && w[1] >= 0.0) {
             zero_crossings += 1;
         }
     }
-    let zcr_hz = (zero_crossings as f32 * sr) / (2.0 * slice.len() as f32);
+    let zcr_hz = (zero_crossings as f32 * sr) / (2.0 * raw_slice.len() as f32);
 
-    let vocal_freqs = [300.0_f32, 550.0, 900.0, 1400.0, 2100.0, 3000.0];
-    let noise_freqs = [60.0_f32, 120.0, 4800.0, 5800.0, 6500.0, 7200.0];
+    // On very short WASAPI callbacks (< 18ms, e.g. 480 samples @ 48kHz), 60 Hz cannot be cleanly
+    // resolved from male F0 (100-150 Hz); only reject obvious ultrasonic hiss via ZCR/high freqs.
+    let vocal_freqs = [140.0_f32, 240.0, 420.0, 700.0, 1150.0, 1800.0, 2700.0];
+    let high_noise_freqs = [5800.0_f32, 6600.0, 7400.0];
+    let low_hum_freqs = [50.0_f32, 60.0];
 
-    let vocal_e: f32 = vocal_freqs.iter().map(|&f| goertzel_power(slice, sr, f)).sum();
-    let noise_e: f32 = noise_freqs.iter().map(|&f| goertzel_power(slice, sr, f)).sum();
+    let vocal_e: f32 = vocal_freqs
+        .iter()
+        .map(|&f| goertzel_power(raw_slice, sr, f))
+        .sum();
+    let mut noise_e: f32 = high_noise_freqs
+        .iter()
+        .map(|&f| goertzel_power(raw_slice, sr, f))
+        .sum();
+    if window_ms >= 18.0 {
+        noise_e += low_hum_freqs
+            .iter()
+            .map(|&f| goertzel_power(raw_slice, sr, f))
+            .sum::<f32>();
+    }
     let total = vocal_e + noise_e;
     if total <= 1e-8 {
         // Pure DC/flat test vectors or ultra-low amplitude
@@ -446,21 +607,23 @@ pub fn speech_band_score(samples: &[f32], sample_rate: u32) -> f32 {
     }
 
     let ratio = (vocal_e / total).clamp(0.0, 1.0);
-    // Extreme ZCR (> 4400 Hz) indicates metallic hiss / white noise clicks, never voiced speech
-    let zcr_penalty = if zcr_hz > 4400.0 { 0.10 } else { 1.0 };
+    // Extreme ZCR (> 5200 Hz) indicates metallic/white-noise hiss, not voiced speech
+    let zcr_penalty = if zcr_hz > 5200.0 { 0.25 } else { 1.0 };
     (ratio * zcr_penalty).clamp(0.0, 1.0)
 }
 
-/// Digital silence pre-filter (< -54 dBFS) so silent buffers never waste CPU on Whisper.
+/// Digital silence pre-filter (< -58 dBFS) so silent buffers never waste CPU on Whisper.
 fn has_real_signal(samples: &[f32]) -> bool {
     if samples.is_empty() {
         return false;
     }
     let sum_sq: f32 = samples.iter().map(|&s| s * s).sum();
     let rms = (sum_sq / samples.len() as f32).sqrt();
-    rms >= 0.002
+    rms >= 0.0012
 }
 
+/// Anti-aliased resampler to 16 kHz: uses boxcar decimation averaging when downsampling
+/// (e.g. 48 kHz -> 16 kHz) so ultrasonic noise does not alias into the Whisper voice band.
 fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     if src_rate == dst_rate || input.is_empty() {
         return input.to_vec();
@@ -468,13 +631,26 @@ fn resample_linear(input: &[f32], src_rate: u32, dst_rate: u32) -> Vec<f32> {
     let ratio = src_rate as f64 / dst_rate as f64;
     let out_len = ((input.len() as f64) / ratio).floor() as usize;
     let mut out = Vec::with_capacity(out_len);
-    for i in 0..out_len {
-        let src_pos = i as f64 * ratio;
-        let idx = src_pos.floor() as usize;
-        let frac = (src_pos - idx as f64) as f32;
-        let a = input[idx];
-        let b = input.get(idx + 1).copied().unwrap_or(a);
-        out.push(a + (b - a) * frac);
+    if src_rate > dst_rate {
+        for i in 0..out_len {
+            let start = (i as f64 * ratio).floor() as usize;
+            let end = (((i + 1) as f64 * ratio).ceil() as usize).min(input.len());
+            if end > start {
+                let sum: f32 = input[start..end].iter().copied().sum();
+                out.push(sum / (end - start) as f32);
+            } else {
+                out.push(input[start.min(input.len() - 1)]);
+            }
+        }
+    } else {
+        for i in 0..out_len {
+            let src_pos = i as f64 * ratio;
+            let idx = src_pos.floor() as usize;
+            let frac = (src_pos - idx as f64) as f32;
+            let a = input[idx];
+            let b = input.get(idx + 1).copied().unwrap_or(a);
+            out.push(a + (b - a) * frac);
+        }
     }
     out
 }
@@ -545,6 +721,33 @@ mod tests {
     }
 
     #[test]
+    fn male_voice_at_48khz_and_single_channel_stereo_are_detected() {
+        // Male voice fundamental (125 Hz) + harmonics at Windows WASAPI 48 kHz (10ms = 480 samples)
+        let sr = 48_000u32;
+        let male_48k: Vec<f32> = (0..480)
+            .map(|i| {
+                let t = i as f32 / sr as f32;
+                0.025 * (2.0 * std::f32::consts::PI * 125.0 * t).sin()
+                    + 0.012 * (2.0 * std::f32::consts::PI * 250.0 * t).sin()
+                    + 0.008 * (2.0 * std::f32::consts::PI * 500.0 * t).sin()
+            })
+            .collect();
+        assert!(speech_band_score(&male_48k, sr) >= 0.40);
+
+        // Stereo mic with dead right channel must NOT suffer -6 dB drop
+        let mut stereo = Vec::with_capacity(male_48k.len() * 2);
+        for &s in &male_48k {
+            stereo.push(s);
+            stereo.push(0.0);
+        }
+        let mono = downmix_and_remove_dc(&stereo, 2);
+        assert_eq!(mono.len(), male_48k.len());
+        let rms_in = (male_48k.iter().map(|s| s * s).sum::<f32>() / male_48k.len() as f32).sqrt();
+        let rms_out = (mono.iter().map(|s| s * s).sum::<f32>() / mono.len() as f32).sqrt();
+        assert!((rms_out - rms_in).abs() < 0.002);
+    }
+
+    #[test]
     fn barge_in_headset_flag_controls_mic_gating_during_tts() {
         let listening = AtomicBool::new(true);
         let tts = AtomicBool::new(true);
@@ -592,5 +795,16 @@ mod tests {
             &mut vad,
         );
         assert!(vad.is_speaking);
+    }
+
+    #[test]
+    fn wasapi_loopback_echo_guard_raises_threshold_during_playback() {
+        let quiet = effective_echo_threshold(0.010, false, 0.0);
+        assert!((quiet - 0.010).abs() < 1e-5);
+        // Loud YouTube playback raises threshold so background video does not trigger mic
+        let youtube = effective_echo_threshold(0.010, false, 0.15);
+        assert!(youtube > 0.06);
+        let tts_echo = effective_echo_threshold(0.010, true, 0.15);
+        assert!(tts_echo >= 0.10);
     }
 }

@@ -161,6 +161,14 @@ pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
         };
     }
 
+    // 1.7. Direct visible browser searches on YouTube / Google ("abre o youtube e pesquisa X", "pesquisa X no youtube/google")
+    if let Some((url, spoken)) = parse_direct_web_search(&norm) {
+        return match app_index::open_url_in_browser(&url) {
+            Ok(()) => Some(spoken),
+            Err(e) => Some(format!("Não consegui abrir o navegador: {e}")),
+        };
+    }
+
     // 2. Dynamic app launcher & window switcher (zero AI call when single-step)
     if !has_multistep_followup(&norm) {
         // 2a. Explicit focus/switch window intent ("vai pro spotify", "muda pro chrome", "foca no discord")
@@ -173,7 +181,7 @@ pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
             }
         }
 
-        // 2b. Explicit open/launch intent ("abre o discord", "inicia o power bi", "abre um novo bloco de notas")
+        // 2b. Explicit open/launch intent ("abre o discord", "abre o youtube pra mim", "abre um novo bloco de notas")
         if let Some((app_query, force_new)) = parse_open_intent(&norm)
             && let Ok(outcome) = app_index::launch_or_focus_app(&app_query, guard, force_new)
         {
@@ -323,9 +331,9 @@ pub fn try_execute_instant(goal: &str, guard: &SafetyGuard) -> Option<String> {
 }
 
 /// Speculative Fast-Path pre-launcher for compound multi-step commands
-/// (e.g. `"abre o Spotify e coloca rock"` or `"abre o Excel e soma a coluna"`).
-/// Opens or focuses the native app immediately before Step 1's screenshot, cutting 1–2 LLM turns.
-pub fn try_prelaunch_compound(goal: &str, guard: &SafetyGuard) -> Option<String> {
+/// (e.g. `"abre o Spotify e coloca rock"`, `"entra no LinkedIn e faz uma publicação"`).
+/// Opens or focuses the native app OR web site immediately before Step 1's screenshot, cutting 1–2 LLM turns.
+pub fn try_prelaunch_compound(goal: &str, guard: &SafetyGuard) -> Option<(String, bool)> {
     let norm = app_index::normalize_pt(goal);
     if !has_multistep_followup(&norm) {
         return None;
@@ -333,19 +341,23 @@ pub fn try_prelaunch_compound(goal: &str, guard: &SafetyGuard) -> Option<String>
 
     let (app_query, force_new) = extract_compound_app_query(&norm)?;
     let matched = app_index::find_best_match(&app_query, 0.80)?;
-    if matched.target.is_web_url() {
-        return None;
-    }
+    let is_web = matched.target.is_web_url();
 
     match app_index::launch_or_focus_app(&app_query, guard, force_new) {
         Ok(LaunchOutcome::Focused {
             display_name,
             window_title,
-        }) => Some(format!(
-            "Aplicativo \"{display_name}\" já foi focado automaticamente ({window_title})."
+        }) => Some((
+            format!(
+                "Aplicativo \"{display_name}\" já foi focado automaticamente ({window_title})."
+            ),
+            is_web,
         )),
-        Ok(LaunchOutcome::Launched { display_name }) => Some(format!(
-            "Aplicativo \"{display_name}\" já foi aberto automaticamente via Fast-Path."
+        Ok(LaunchOutcome::Launched { display_name }) => Some((
+            format!(
+                "\"{display_name}\" já foi aberto automaticamente na tela real via Fast-Path."
+            ),
+            is_web,
         )),
         Err(_) => None,
     }
@@ -417,6 +429,214 @@ fn parse_alias_command(norm: &str) -> Option<(String, String)> {
     None
 }
 
+fn strip_trailing_politeness(text: &str) -> &str {
+    let mut s = text.trim();
+    loop {
+        let before = s;
+        for suffix in [
+            " por gentileza",
+            " por favor",
+            " pra mim",
+            " para mim",
+            " obrigado",
+            " obrigada",
+            " beleza",
+            " valeu",
+            " agora",
+            " aqui",
+            " pfv",
+            " ai",
+            " la",
+        ] {
+            if let Some(rest) = s.strip_suffix(suffix) {
+                s = rest.trim();
+            }
+        }
+        if s == before {
+            break;
+        }
+    }
+    s
+}
+
+fn url_encode_query(query: &str) -> String {
+    let mut out = String::with_capacity(query.len() * 2);
+    for b in query.trim().bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            b' ' => out.push('+'),
+            _ => out.push_str(&format!("%{b:02X}")),
+        }
+    }
+    out
+}
+
+/// Parses direct YouTube / Google searches into visible browser URLs so voice requests like
+/// `"abre o youtube e pesquisa lofi"` or `"pesquisa receita de bolo no google"` open immediately
+/// in the user's real Windows browser.
+fn parse_direct_web_search(norm: &str) -> Option<(String, String)> {
+    let clean_norm = strip_trailing_politeness(norm);
+
+    // Pattern A: "abre o youtube e pesquisa/busca/toca/coloca/procura <query>"
+    for yt_prefix in [
+        "abre o youtube e ",
+        "abra o youtube e ",
+        "abrir o youtube e ",
+        "abre youtube e ",
+        "entra no youtube e ",
+        "vai pro youtube e ",
+        "vai no youtube e ",
+    ] {
+        let rest_opt = clean_norm.strip_prefix(yt_prefix).or_else(|| {
+            let spaced = format!(" {yt_prefix}");
+            clean_norm.find(&spaced).map(|i| &clean_norm[i + spaced.len()..])
+        });
+        if let Some(after) = rest_opt {
+            for verb in [
+                "pesquisa por ",
+                "pesquise por ",
+                "pesquisar por ",
+                "pesquisa ",
+                "pesquise ",
+                "pesquisar ",
+                "busca por ",
+                "busque por ",
+                "buscar por ",
+                "busca ",
+                "busque ",
+                "buscar ",
+                "procura por ",
+                "procure por ",
+                "procurar por ",
+                "procura ",
+                "procure ",
+                "procurar ",
+                "toca ",
+                "toque ",
+                "tocar ",
+                "coloca ",
+                "coloque ",
+                "colocar ",
+                "bota ",
+                "botar ",
+            ] {
+                if let Some(q) = after.strip_prefix(verb) {
+                    let q = strip_trailing_politeness(q);
+                    if q.len() >= 2 {
+                        let url = format!(
+                            "https://www.youtube.com/results?search_query={}",
+                            url_encode_query(q)
+                        );
+                        return Some((url, format!("Pesquisando {q} no YouTube.")));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern B: "pesquisa/busca/toca/procura <query> no youtube" or "no google"
+    for (site_suffix, base_url, site_label) in [
+        (
+            " no youtube",
+            "https://www.youtube.com/results?search_query=",
+            "YouTube",
+        ),
+        (
+            " no you tube",
+            "https://www.youtube.com/results?search_query=",
+            "YouTube",
+        ),
+        (
+            " no google",
+            "https://www.google.com/search?q=",
+            "Google",
+        ),
+    ] {
+        if let Some(before_site) = clean_norm.strip_suffix(site_suffix) {
+            for verb in [
+                "pesquisa por ",
+                "pesquise por ",
+                "pesquisar por ",
+                "pesquisa ",
+                "pesquise ",
+                "pesquisar ",
+                "busca por ",
+                "busque por ",
+                "buscar por ",
+                "busca ",
+                "busque ",
+                "buscar ",
+                "procura por ",
+                "procure por ",
+                "procurar por ",
+                "procura ",
+                "procure ",
+                "procurar ",
+                "toca ",
+                "toque ",
+                "tocar ",
+                "coloca ",
+                "coloque ",
+                "colocar ",
+                "bota ",
+                "botar ",
+            ] {
+                let q_opt = before_site.strip_prefix(verb).or_else(|| {
+                    let spaced = format!(" {verb}");
+                    before_site.find(&spaced).map(|i| &before_site[i + spaced.len()..])
+                });
+                if let Some(q) = q_opt {
+                    let q = strip_trailing_politeness(q);
+                    if q.len() >= 2 {
+                        let url = format!("{base_url}{}", url_encode_query(q));
+                        return Some((url, format!("Pesquisando {q} no {site_label}.")));
+                    }
+                }
+            }
+        }
+    }
+
+    // Pattern C: "abre o google e pesquisa/busca <query>"
+    for g_prefix in [
+        "abre o google e ",
+        "abra o google e ",
+        "abrir o google e ",
+        "abre google e ",
+    ] {
+        if let Some(after) = clean_norm.strip_prefix(g_prefix) {
+            for verb in [
+                "pesquisa por ",
+                "pesquise por ",
+                "pesquisar por ",
+                "pesquisa ",
+                "pesquise ",
+                "pesquisar ",
+                "busca por ",
+                "busque por ",
+                "buscar por ",
+                "busca ",
+                "busque ",
+                "buscar ",
+                "procura ",
+                "procure ",
+                "procurar ",
+            ] {
+                if let Some(q) = after.strip_prefix(verb) {
+                    let q = strip_trailing_politeness(q);
+                    if q.len() >= 2 {
+                        let url = format!("https://www.google.com/search?q={}", url_encode_query(q));
+                        return Some((url, format!("Pesquisando {q} no Google.")));
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
 fn parse_focus_intent(norm: &str) -> Option<String> {
     let prefixes = [
         "vai pro ",
@@ -424,6 +644,8 @@ fn parse_focus_intent(norm: &str) -> Option<String> {
         "vai para o ",
         "vai para a ",
         "vai para ",
+        "vai no ",
+        "vai na ",
         "muda pro ",
         "muda pra ",
         "muda para o ",
@@ -440,8 +662,13 @@ fn parse_focus_intent(norm: &str) -> Option<String> {
         "mostra a ",
     ];
     for p in prefixes {
-        if let Some(rest) = norm.strip_prefix(p) {
-            let cleaned = app_index::strip_leading_articles(rest);
+        let rest_opt = norm.strip_prefix(p).or_else(|| {
+            let spaced = format!(" {p}");
+            norm.find(&spaced).map(|idx| &norm[idx + spaced.len()..])
+        });
+        if let Some(rest) = rest_opt {
+            let trimmed = strip_trailing_politeness(rest);
+            let cleaned = app_index::strip_leading_articles(trimmed);
             if cleaned.len() >= 2 && cleaned.split_whitespace().count() <= 5 {
                 return Some(cleaned.to_string());
             }
@@ -465,6 +692,15 @@ fn parse_open_intent(norm: &str) -> Option<(String, bool)> {
         "rodar ",
         "lanca ",
         "lancar ",
+        "acessa ",
+        "acesse ",
+        "acessar ",
+        "entra no ",
+        "entra na ",
+        "entre no ",
+        "entre na ",
+        "entrar no ",
+        "entrar na ",
     ];
 
     for cue in cues {
@@ -473,7 +709,7 @@ fn parse_open_intent(norm: &str) -> Option<(String, bool)> {
             norm.find(&spaced).map(|idx| &norm[idx + spaced.len()..])
         });
         if let Some(rest) = rest_opt {
-            let rest = rest.trim();
+            let rest = strip_trailing_politeness(rest);
             let force_new = rest.starts_with("um novo ")
                 || rest.starts_with("uma nova ")
                 || rest.starts_with("novo ")
@@ -485,12 +721,61 @@ fn parse_open_intent(norm: &str) -> Option<(String, bool)> {
                     .or_else(|| rest.strip_prefix("outra "))
                     .unwrap_or(rest),
             );
-            if cleaned.len() >= 2 && cleaned.split_whitespace().count() <= 5 {
+            if cleaned.len() >= 2
+                && cleaned.split_whitespace().count() <= 5
+                && !is_on_screen_content_target(cleaned)
+            {
                 return Some((cleaned.to_string(), force_new));
             }
         }
     }
     None
+}
+
+/// Targets that refer to on-screen content inside an open webpage/app (e.g. `"abre o vídeo"`,
+/// `"abre esse post"`, `"abre o primeiro link"`) rather than an installed Windows app —
+/// must always fall through to visual desktop control!
+fn is_on_screen_content_target(cleaned: &str) -> bool {
+    let content_words = [
+        "video",
+        "videos",
+        "post",
+        "postagem",
+        "publicacao",
+        "link",
+        "canal",
+        "playlist",
+        "perfil",
+        "mensagem",
+        "mensagens",
+        "conversa",
+        "notificacao",
+        "notificacoes",
+        "comentario",
+        "comentarios",
+        "documento",
+        "arquivo",
+        "pagina",
+        "aba",
+        "guia",
+        "menu",
+        "foto",
+        "imagem",
+    ];
+    let tokens: Vec<&str> = cleaned.split_whitespace().collect();
+    if tokens.is_empty() {
+        return false;
+    }
+    // Single or ordinal/demonstrative content nouns like "video", "esse video", "primeiro video", "os videos"
+    let has_content_noun = tokens.iter().any(|t| content_words.contains(t));
+    if !has_content_noun {
+        return false;
+    }
+    // Never block "explorador de arquivos" / "gerenciador de arquivos" / "meus arquivos"
+    if cleaned.contains("explorador") || cleaned.contains("gerenciador") || cleaned == "meus arquivos" {
+        return false;
+    }
+    true
 }
 
 fn extract_compound_app_query(norm: &str) -> Option<(String, bool)> {
@@ -620,6 +905,37 @@ mod tests {
             parse_alias_command("chama o visual studio code de codigo"),
             Some(("visual studio code".into(), "codigo".into()))
         );
+        // Natural polite Portuguese speech ("pra mim", "por favor", "site do", "app do")
+        assert_eq!(
+            parse_open_intent("abre o youtube pra mim"),
+            Some(("youtube".into(), false))
+        );
+        assert_eq!(
+            parse_open_intent("pode abrir o site do youtube por favor"),
+            Some(("youtube".into(), false))
+        );
+        assert_eq!(
+            parse_open_intent("abre o aplicativo do whatsapp ai"),
+            Some(("whatsapp".into(), false))
+        );
+        assert_eq!(
+            parse_open_intent("entra no instagram agora"),
+            Some(("instagram".into(), false))
+        );
+        assert_eq!(
+            parse_direct_web_search("abre o youtube e pesquisa lofi hip hop pra mim"),
+            Some((
+                "https://www.youtube.com/results?search_query=lofi+hip+hop".into(),
+                "Pesquisando lofi hip hop no YouTube.".into()
+            ))
+        );
+        assert_eq!(
+            parse_direct_web_search("pesquisa receita de bolo no google"),
+            Some((
+                "https://www.google.com/search?q=receita+de+bolo".into(),
+                "Pesquisando receita de bolo no Google.".into()
+            ))
+        );
     }
 
     #[test]
@@ -651,6 +967,22 @@ mod tests {
         assert_eq!(
             get_recent_repeatable(now + Duration::from_secs(REPEAT_TTL_SECS + 1)),
             None
+        );
+    }
+
+    #[test]
+    fn on_screen_content_targets_fall_through_to_visual_control_while_file_manager_opens() {
+        assert_eq!(parse_open_intent("abre o video"), None);
+        assert_eq!(parse_open_intent("abre os videos"), None);
+        assert_eq!(parse_open_intent("abre o primeiro video"), None);
+        assert_eq!(parse_open_intent("abre esse post"), None);
+        assert_eq!(
+            parse_open_intent("abre o gerenciador de arquivos"),
+            Some(("gerenciador de arquivos".into(), false))
+        );
+        assert_eq!(
+            parse_open_intent("entra no linkedin"),
+            Some(("linkedin".into(), false))
         );
     }
 }

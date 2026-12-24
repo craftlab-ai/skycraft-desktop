@@ -1,6 +1,7 @@
 use crate::app_index;
+use crate::browser_cdp;
 use crate::capture::{self, ScreenRingBuffer};
-use crate::control::{self, DesktopAction};
+use crate::control::{self, CoordMap, DesktopAction};
 use crate::cursor_overlay;
 use crate::fast_commands;
 use crate::providers::{self, ProviderKind, StepContext};
@@ -119,12 +120,13 @@ pub async fn run_goal(
 
     let mut history: Vec<String> = conversation_memory;
 
-    // 1. Antigravity Full Power Mode (autonomous browser, web search, skills, MCPs, knowledge)
-    //    Whenever Antigravity is selected and the user isn't explicitly asking to click/type
-    //    inside a local native Windows app, unleash agy's full native toolset!
-    if provider == ProviderKind::Antigravity && !needs_local_desktop_control_with_guard(&goal, &guard)
-    {
-        emit(AgentEvent::Thinking("Antigravity (Web/Skills)...".into()));
+    // 1. Desktop-First routing for Antigravity:
+    //    Skycraft is a general computer-use agent (browsers, YouTube videos, LinkedIn posts,
+    //    documents, File Explorer, native apps). Only route to `request_antigravity_full`
+    //    (headless chat/web research without screen control) for PURE general-knowledge chat
+    //    or explicit web-only research that does NOT involve operating the user's screen/apps.
+    if provider == ProviderKind::Antigravity && is_pure_chat_or_web_research(&goal, &guard) {
+        emit(AgentEvent::Thinking("Antigravity (Chat/Web)...".into()));
         match providers::request_antigravity_full(&goal, &history, &guard).await {
             Ok(answer) => {
                 if guard.is_killed() {
@@ -172,19 +174,20 @@ pub async fn run_goal(
         }
     }
 
-    // 2.5. Speculative Fast-Path pre-launch for compound commands ("abre o Spotify e toca rock")
-    //      Opens/focuses the native app BEFORE Step 1's screenshot, eliminating 1-2 LLM turns.
+    // 2.5. Speculative Fast-Path pre-launch for compound commands ("abre o Spotify e toca rock",
+    //      "entra no LinkedIn e faz uma publicação"). Opens/focuses the app or site BEFORE Step 1!
     let prelaunch_goal = goal.clone();
     let prelaunch_guard = guard.clone();
-    if let Ok(Some(prelaunch_msg)) = tokio::task::spawn_blocking(move || {
+    if let Ok(Some((prelaunch_msg, is_web))) = tokio::task::spawn_blocking(move || {
         fast_commands::try_prelaunch_compound(&prelaunch_goal, &prelaunch_guard)
     })
     .await
     {
         emit(AgentEvent::Log(format!("[Fast-Path] {prelaunch_msg}")));
         history.push(format!("[Fast-Path] {prelaunch_msg}"));
+        let settle_ms = if is_web { 1500 } else { 550 };
         tokio::select! {
-            _ = tokio::time::sleep(Duration::from_millis(450)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(settle_ms)) => {}
             _ = guard.cancelled() => {
                 cursor_overlay::hide();
                 emit(AgentEvent::Error("Interrompido.".into()));
@@ -214,7 +217,7 @@ pub async fn run_goal(
         )));
 
         // Fail-closed privacy: NEVER capture a screenshot if UI Automation inspection fails
-        let ui_snapshot = match tokio::task::spawn_blocking(|| ui_tree::snapshot_active_ui(45))
+        let ui_snapshot = match tokio::task::spawn_blocking(|| ui_tree::snapshot_active_ui(90))
             .await
         {
             Ok(Ok(s)) => s,
@@ -318,11 +321,34 @@ pub async fn run_goal(
             .collect();
         let suggested_apps = app_index::suggest_top_apps(&goal, 5);
         let som_table = som_result.prompt_table();
+        let cdp_snapshot = if use_som && browser_cdp::is_cdp_available() {
+            let win_t = ui_snapshot.active_window.clone();
+            tokio::task::spawn_blocking(move || browser_cdp::snapshot_active_page_dom(&win_t, 60))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(ref cdp) = cdp_snapshot
+            && !cdp.elements.is_empty()
+        {
+            emit(AgentEvent::Log(format!(
+                "[CDP DOM] {} elementos lidos em \"{}\"",
+                cdp.elements.len(),
+                cdp.tab_title
+            )));
+        }
+        let cdp_dom_table = cdp_snapshot
+            .as_ref()
+            .map(|s| s.prompt_table())
+            .unwrap_or_default();
         let ring_summary = options
             .ring_buffer
             .as_ref()
             .and_then(|rb| rb.recent_change_summary());
 
+        let is_complex_task = providers::antigravity::is_complex_desktop_goal(&goal);
         let step_ctx = StepContext {
             goal: &goal,
             step_index: step,
@@ -333,15 +359,18 @@ pub async fn run_goal(
             open_windows: &open_windows,
             suggested_apps: &suggested_apps,
             som_table: &som_table,
+            cdp_dom_table: &cdp_dom_table,
             ring_summary: ring_summary.as_deref(),
             steering_notes: &steering_notes,
             no_change_streak,
+            is_complex_task,
         };
 
         let bounds = Some((frame.screen_width, frame.screen_height));
         let mut did_mutate = false;
         let stream_enabled = options.streaming_actions;
         let som_for_stream = som_result.clone();
+        let cdp_for_stream = cdp_snapshot.clone();
         let mut streamed_history: Vec<String> = Vec::new();
 
         let (decision, streamed_count) = match providers::request_next_action_streaming(
@@ -352,7 +381,14 @@ pub async fn run_goal(
                 if !stream_enabled || guard.is_killed() {
                     return false;
                 }
-                if detect_action_risk_with_som(&stream_act, &som_for_stream, &guard).is_some() {
+                if detect_action_risk_with_context(
+                    &stream_act,
+                    &som_for_stream,
+                    cdp_for_stream.as_ref(),
+                    &guard,
+                )
+                .is_some()
+                {
                     return false;
                 }
                 let resolved = resolve_som_action(stream_act, &som_for_stream);
@@ -363,7 +399,13 @@ pub async fn run_goal(
                     did_mutate = true;
                 }
                 emit(AgentEvent::Acting("Executando (stream)...".into()));
-                match control::execute_action(&resolved, &guard, bounds, Some(&agent_acting)) {
+                match execute_action_with_cdp(
+                    &resolved,
+                    cdp_for_stream.as_ref(),
+                    &guard,
+                    bounds,
+                    Some(&agent_acting),
+                ) {
                     Ok(summary) => {
                         emit(AgentEvent::Log(format!("[{step}][stream] -> {summary}")));
                         streamed_history.push(format!("Passo {step} (stream): {summary}"));
@@ -389,6 +431,7 @@ pub async fn run_goal(
             return;
         }
 
+        let coord_space = decision.coord_space;
         let (thought, all_actions, ai_needs_confirm, ai_confirm_prompt) = decision.into_action_list();
         emit(AgentEvent::Log(format!("[{step}] {thought}")));
 
@@ -403,15 +446,31 @@ pub async fn run_goal(
             .skip(streamed_count)
             .collect();
 
-        // Check ALL remaining actions in the batch for safety risks; never let AI or SomClick override SafetyGuard
+        // Check ALL remaining actions in the batch for safety risks; never let AI, SoM, or CDP override SafetyGuard
         let detected_risks: Vec<String> = remaining_raw
             .iter()
-            .filter_map(|a| detect_action_risk_with_som(a, &som_result, &guard))
+            .filter_map(|a| {
+                detect_action_risk_with_context(a, &som_result, cdp_snapshot.as_ref(), &guard)
+            })
             .collect();
 
         let actions: Vec<DesktopAction> = remaining_raw
             .into_iter()
-            .map(|a| resolve_som_action(a, &som_result))
+            .map(|a| {
+                // Remap raw (x, y) coordinates BEFORE resolving SomClick (SoM marks are already in real screen pixels)
+                let remapped = a.remap_coords(
+                    coord_space,
+                    CoordMap {
+                        screen_w: frame.screen_width,
+                        screen_h: frame.screen_height,
+                        image_w: frame.image_width,
+                        image_h: frame.image_height,
+                        monitor_x: frame.monitor_x,
+                        monitor_y: frame.monitor_y,
+                    },
+                );
+                resolve_som_action(remapped, &som_result)
+            })
             .collect();
 
         if ai_needs_confirm || !detected_risks.is_empty() {
@@ -447,6 +506,7 @@ pub async fn run_goal(
         }
 
         let mut pending_done: Option<String> = None;
+        let mut last_wait_ms: u64 = 0;
 
         for action in actions {
             if guard.is_killed() {
@@ -487,6 +547,9 @@ pub async fn run_goal(
 
             if action.is_mutating() {
                 did_mutate = true;
+                last_wait_ms = 0;
+            } else if let DesktopAction::Wait { ms } = action {
+                last_wait_ms = ms;
             }
 
             emit(AgentEvent::Acting(thought.clone()));
@@ -494,8 +557,15 @@ pub async fn run_goal(
             let action_clone = action.clone();
             let guard_clone = guard.clone();
             let acting_clone = agent_acting.clone();
+            let cdp_clone = cdp_snapshot.clone();
             let exec_result = tokio::task::spawn_blocking(move || {
-                control::execute_action(&action_clone, &guard_clone, bounds, Some(&acting_clone))
+                execute_action_with_cdp(
+                    &action_clone,
+                    cdp_clone.as_ref(),
+                    &guard_clone,
+                    bounds,
+                    Some(&acting_clone),
+                )
             })
             .await;
 
@@ -524,18 +594,23 @@ pub async fn run_goal(
             return;
         }
 
-        // Dense 256x160 post-action visual verification (in-memory only, never overwrites masked JPEG)
+        // Dense 256x160 post-action visual + foreground-title verification (in-memory only)
         if did_mutate {
-            tokio::time::sleep(Duration::from_millis(280)).await;
+            let settle_ms = if last_wait_ms >= 500 { 120 } else { 260 };
+            tokio::time::sleep(Duration::from_millis(settle_ms)).await;
             let after_luma = tokio::task::spawn_blocking(capture::capture_luma_grid_only)
                 .await
                 .ok()
                 .and_then(|r| r.ok());
 
-            let visual_changed = after_luma
-                .as_ref()
-                .map(|grid| capture::frame_changed(&frame.luma_grid, grid))
-                .unwrap_or(true);
+            let title_changed = win_hooks::foreground_window_title()
+                .is_some_and(|t| !t.eq_ignore_ascii_case("skycraft") && t != ui_snapshot.active_window);
+
+            let visual_changed = title_changed
+                || after_luma
+                    .as_ref()
+                    .map(|grid| capture::frame_changed(&frame.luma_grid, grid))
+                    .unwrap_or(true);
 
             if !visual_changed {
                 no_change_streak += 1;
@@ -569,6 +644,66 @@ pub async fn run_goal(
     emit(AgentEvent::Finished(format!(
         "Concluído ({max_steps} passos)."
     )));
+}
+
+fn execute_action_with_cdp(
+    action: &DesktopAction,
+    cdp_snapshot: Option<&browser_cdp::CdpPageSnapshot>,
+    guard: &SafetyGuard,
+    bounds: Option<(u32, u32)>,
+    agent_acting: Option<&AtomicBool>,
+) -> anyhow::Result<String> {
+    if guard.is_killed() {
+        cursor_overlay::hide();
+        return Err(anyhow::anyhow!("Execução interrompida pelo Kill Switch"));
+    }
+    match action {
+        DesktopAction::BrowserClick { id } => {
+            let snap = cdp_snapshot.ok_or_else(|| {
+                anyhow::anyhow!("Sessão CDP indisponível para BrowserClick [{id}]")
+            })?;
+            browser_cdp::click_element(&snap.ws_url, *id)
+        }
+        DesktopAction::BrowserType {
+            id,
+            text,
+            press_enter,
+        } => {
+            let snap = cdp_snapshot.ok_or_else(|| {
+                anyhow::anyhow!("Sessão CDP indisponível para BrowserType [{id}]")
+            })?;
+            browser_cdp::type_into_element(&snap.ws_url, *id, text, press_enter.unwrap_or(false))
+        }
+        DesktopAction::BrowserNavigate { url } => {
+            if let Some(snap) = cdp_snapshot {
+                browser_cdp::navigate_active_tab(&snap.ws_url, url)
+            } else {
+                control::execute_action(
+                    &DesktopAction::OpenUrl { url: url.clone() },
+                    guard,
+                    bounds,
+                    agent_acting,
+                )
+            }
+        }
+        _ => control::execute_action(action, guard, bounds, agent_acting),
+    }
+}
+
+fn detect_action_risk_with_context(
+    action: &DesktopAction,
+    som_res: &som::SomOverlayResult,
+    cdp_res: Option<&browser_cdp::CdpPageSnapshot>,
+    guard: &SafetyGuard,
+) -> Option<String> {
+    if let DesktopAction::BrowserClick { id } = action
+        && let Some(el) = cdp_res.and_then(|s| s.resolve(*id))
+    {
+        return guard.detect_risky_action(&DesktopAction::UiClick {
+            name: el.label.clone(),
+        });
+    }
+    detect_action_risk_with_som(action, som_res, guard)
 }
 
 fn detect_action_risk_with_som(
@@ -621,14 +756,198 @@ pub fn is_barge_in_stop_word(transcript: &str) -> bool {
     )
 }
 
+/// Desktop-first classifier: returns `true` ONLY when the user's request is pure spoken Q&A,
+/// casual conversation, or explicit headless web research that does NOT involve operating
+/// the user's visible screen, browser tabs, YouTube videos, LinkedIn, documents, files, or apps.
+#[cfg_attr(not(test), allow(dead_code))]
+fn is_pure_chat_or_web_research(goal: &str, guard: &SafetyGuard) -> bool {
+    let lower = goal.to_lowercase();
+    let norm = app_index::normalize_pt(goal);
+
+    // Explicit Antigravity headless/browser-subagent invocation
+    if norm.contains("no browser do antigravity") || norm.contains("no antigravity") {
+        return true;
+    }
+
+    // Any desktop/browser/document/app/screen action verb or object MUST use live visual desktop control!
+    if needs_local_desktop_control_with_guard(goal, guard) {
+        return false;
+    }
+
+    let desktop_action_words = [
+        "abre",
+        "abra",
+        "abrir",
+        "fecha",
+        "feche",
+        "fechar",
+        "entra",
+        "entre",
+        "entrar",
+        "acessa",
+        "acesse",
+        "acessar",
+        "posta",
+        "poste",
+        "postar",
+        "publica",
+        "publique",
+        "publicar",
+        "publicacao",
+        "postagem",
+        "escreve",
+        "escreva",
+        "escrever",
+        "redige",
+        "redija",
+        "preenche",
+        "preencha",
+        "preencher",
+        "edita",
+        "edite",
+        "editar",
+        "cria",
+        "crie",
+        "criar",
+        "envia",
+        "envie",
+        "enviar",
+        "manda",
+        "mande",
+        "mandar",
+        "responde",
+        "responda",
+        "responder",
+        "comenta",
+        "comente",
+        "comentar",
+        "curte",
+        "curtir",
+        "inscreve",
+        "toca",
+        "toque",
+        "reproduz",
+        "reproduza",
+        "assiste",
+        "assistir",
+        "baixa",
+        "baixe",
+        "baixar",
+        "salva",
+        "salve",
+        "salvar",
+        "apaga",
+        "apague",
+        "exclui",
+        "deleta",
+        "renomeia",
+        "move",
+        "mover",
+        "muda",
+        "mude",
+        "troca",
+        "troque",
+        "volta",
+        "avanca",
+        "atualiza",
+        "recarrega",
+        "video",
+        "videos",
+        "documento",
+        "documentos",
+        "arquivo",
+        "arquivos",
+        "pasta",
+        "pastas",
+        "navegador",
+        "aba",
+        "guia",
+        "pagina",
+        "linkedin",
+        "youtube",
+        "whatsapp",
+        "gmail",
+        "outlook",
+        "instagram",
+        "facebook",
+        "twitter",
+        "firefox",
+        "chrome",
+        "edge",
+        "planilha",
+        "formulario",
+        "desktop",
+        "tela",
+        "janela",
+        "botao",
+        "link",
+        "menu",
+    ];
+    if norm
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|w| desktop_action_words.contains(&w))
+    {
+        return false;
+    }
+
+    // Pure Q&A, greetings, explanations, or spoken web lookups ("o que é docker", "pesquisa receita de bolo")
+    let pure_chat_or_lookup_cues = [
+        "o que e ",
+        "quem e ",
+        "quem foi ",
+        "qual e ",
+        "qual a ",
+        "quais sao ",
+        "quanto e ",
+        "quanto esta ",
+        "quanto custa ",
+        "como fazer ",
+        "como funciona ",
+        "como trocar ",
+        "por que ",
+        "porque ",
+        "me explica",
+        "explique",
+        "me conta",
+        "me fale sobre",
+        "me diz",
+        "diga ",
+        "resuma sobre",
+        "pesquisa ",
+        "pesquise ",
+        "busca ",
+        "busque ",
+        "previsao do tempo",
+        "cotacao ",
+        "traduz ",
+        "traduza ",
+        "ola",
+        "oi",
+        "bom dia",
+        "boa tarde",
+        "boa noite",
+        "tudo bem",
+        "obrigado",
+        "obrigada",
+        "valeu",
+    ];
+    if pure_chat_or_lookup_cues
+        .iter()
+        .any(|cue| norm.starts_with(cue) || norm == cue.trim() || lower.contains(cue))
+    {
+        return true;
+    }
+
+    // Default to visual desktop control whenever intent is ambiguous so the user is never stuck headless!
+    false
+}
+
 /// Returns true when the user explicitly asks to manipulate local native Windows UI
 /// (clicking on screen, typing into a local app, scrolling a local window, inspecting screen,
 /// guiding visually with annotations, or acting inside an installed native Windows app / open window).
-/// Everything else (web browsing, shopping, research, coding, files, skills, chat) uses
-/// Antigravity's full autonomous browser + skills + knowledge engine directly!
 #[cfg_attr(not(test), allow(dead_code))]
 fn needs_local_desktop_control(goal: &str) -> bool {
-    needs_local_desktop_control_with_guard(goal, &SafetyGuard::default())
+    !is_pure_chat_or_web_research(goal, &SafetyGuard::default())
 }
 
 fn needs_local_desktop_control_with_guard(goal: &str, guard: &SafetyGuard) -> bool {
@@ -639,14 +958,22 @@ fn needs_local_desktop_control_with_guard(goal: &str, guard: &SafetyGuard) -> bo
         "escreva no",
         "na tela",
         "minha tela",
+        "essa tela",
+        "nesta tela",
         "nessa janela",
         "essa janela",
         "bloco de notas",
         "rola a tela",
+        "rola pra",
+        "rola para",
         "desce a tela",
         "sobe a tela",
         "fecha a janela",
         "feche a janela",
+        "fecha isso",
+        "feche isso",
+        "fecha essa",
+        "feche essa",
         "me mostra",
         "me mostre",
         "me guia",
@@ -656,6 +983,62 @@ fn needs_local_desktop_control_with_guard(goal: &str, guard: &SafetyGuard) -> bo
         "aponta onde",
         "limpa as anotações",
         "limpa as anotacoes",
+        "o que está escrito",
+        "o que esta escrito",
+        "o que tá escrito",
+        "o que ta escrito",
+        "o que tem aberto",
+        "o que está aberto",
+        "o que esta aberto",
+        "lê isso",
+        "leia isso",
+        "lê aqui",
+        "leia aqui",
+        "lê a tela",
+        "leia a tela",
+        "olha aqui",
+        "olha isso",
+        "olhe aqui",
+        "vê aqui",
+        "veja aqui",
+        "traduz isso",
+        "traduz essa",
+        "resume isso",
+        "resuma isso",
+        "modo escuro",
+        "modo claro",
+        "muda o tema",
+        "mude o tema",
+        "responde essa",
+        "responda essa",
+        "responde a mensagem",
+        "responda a mensagem",
+        "preenche esse",
+        "preencha esse",
+        "envia isso",
+        "envie isso",
+        "salva isso",
+        "salve isso",
+        "dá play",
+        "da play",
+        "pausa o",
+        "pause o",
+        "aumenta a fonte",
+        "diminui a fonte",
+        "dá zoom",
+        "da zoom",
+        "ativa o",
+        "ative o",
+        "ativa a",
+        "ative a",
+        "desativa o",
+        "desative o",
+        "desativa a",
+        "desative a",
+        "marca essa",
+        "marque essa",
+        "desmarca essa",
+        "desmarque essa",
     ];
     if phrase_triggers.iter().any(|p| lower.contains(p)) {
         return true;
@@ -667,6 +1050,14 @@ fn needs_local_desktop_control_with_guard(goal: &str, guard: &SafetyGuard) -> bo
         "clicar",
         "digita",
         "digite",
+        "aperta",
+        "aperte",
+        "pressiona",
+        "pressione",
+        "seleciona",
+        "selecione",
+        "arrasta",
+        "arraste",
         "notepad",
         "excel",
         "word",
@@ -758,6 +1149,16 @@ mod tests {
         assert!(needs_local_desktop_control("cola o texto aqui"));
         assert!(needs_local_desktop_control("me mostra onde fica o botão salvar"));
         assert!(needs_local_desktop_control("me guia nessa tela"));
+        assert!(needs_local_desktop_control("ativa o modo escuro"));
+        assert!(needs_local_desktop_control("lê o que tá escrito aqui"));
+        assert!(needs_local_desktop_control("responde essa mensagem"));
+        assert!(needs_local_desktop_control("preenche esse formulário"));
+        assert!(needs_local_desktop_control("aperta enter"));
+        assert!(needs_local_desktop_control("abre o vídeo"));
+        assert!(needs_local_desktop_control("abre os vídeos"));
+        assert!(needs_local_desktop_control("entra no LinkedIn e faz uma publicação"));
+        assert!(needs_local_desktop_control("preenche esse documento pra mim"));
+        assert!(needs_local_desktop_control("abre o gerenciador de arquivos"));
     }
 
     #[test]

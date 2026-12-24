@@ -1,10 +1,11 @@
 use crate::agent::{self, AgentEvent, AgentOptions, SteeringQueue};
+use crate::browser_cdp;
 use crate::capture::{self, ScreenRingBuffer};
 use crate::cursor_overlay;
 use crate::providers::{
     self, ProviderKind,
     antigravity::{self, AgyModel},
-    ollama,
+    direct_api, ollama,
 };
 use crate::safety::SafetyGuard;
 use crate::screen_overlay;
@@ -47,7 +48,7 @@ pub struct SkycraftOrbApp {
     rt: Arc<Runtime>,
     guard: SafetyGuard,
     provider: ProviderKind,
-    provider_status: [(ProviderKind, bool); 5],
+    provider_status: [(ProviderKind, bool); 6],
     agy_auth_status: String,
     orb_state: OrbState,
     caption: String,
@@ -90,6 +91,7 @@ pub struct SkycraftOrbApp {
     last_esc_press: Option<Instant>,
     confirm_shown_at: Option<Instant>,
     pending_confirm: Option<(String, oneshot::Sender<bool>)>,
+    capture_excluded: bool,
 }
 
 impl SkycraftOrbApp {
@@ -192,12 +194,25 @@ impl SkycraftOrbApp {
 
             match LocalWhisper::load() {
                 Ok(mut whisper) => {
+                    let _ = tx_voice.send((
+                        0,
+                        AgentEvent::Log(format!("Modelo de voz local: {}", whisper.model_id())),
+                    ));
                     let _ = tx_voice.send((0, AgentEvent::VoiceReady));
                     ctx_voice.request_repaint();
 
                     let mut cached_early: Option<String> = None;
 
-                    while let Ok(chunk) = utterance_rx.recv() {
+                    while let Ok(mut chunk) = utterance_rx.recv() {
+                        // Drain stale queued utterances if newer audio already arrived while CPU was busy
+                        let mut drained_stale = false;
+                        while let Ok(newer) = utterance_rx.try_recv() {
+                            chunk = newer;
+                            drained_stale = true;
+                        }
+                        if drained_stale {
+                            cached_early = None;
+                        }
                         match chunk {
                             MicUtterance::Early(pcm_16k) => {
                                 if !listening_voice.load(Ordering::Relaxed) {
@@ -206,7 +221,7 @@ impl SkycraftOrbApp {
                                 }
                                 cached_early = whisper.transcribe_pt(&pcm_16k).ok();
                             }
-                            MicUtterance::ConfirmEarly => {
+                            MicUtterance::ConfirmEarly(fallback_pcm) => {
                                 if !listening_voice.load(Ordering::Relaxed) {
                                     cached_early = None;
                                     continue;
@@ -215,6 +230,27 @@ impl SkycraftOrbApp {
                                     && !text.is_empty()
                                 {
                                     let _ = tx_voice.send((0, AgentEvent::VoiceTranscript(text)));
+                                    ctx_voice.request_repaint();
+                                } else if !fallback_pcm.is_empty() {
+                                    let _ = tx_voice.send((0, AgentEvent::VoiceTranscribing));
+                                    ctx_voice.request_repaint();
+                                    match whisper.transcribe_pt(&fallback_pcm) {
+                                        Ok(text) if !text.is_empty()
+                                            && listening_voice.load(Ordering::Relaxed) =>
+                                        {
+                                            let _ = tx_voice
+                                                .send((0, AgentEvent::VoiceTranscript(text)));
+                                        }
+                                        Ok(_) => {
+                                            let _ = tx_voice.send((0, AgentEvent::VoiceReady));
+                                        }
+                                        Err(e) => {
+                                            let _ = tx_voice.send((
+                                                0,
+                                                AgentEvent::Error(format!("Erro Whisper: {e}")),
+                                            ));
+                                        }
+                                    }
                                     ctx_voice.request_repaint();
                                 }
                             }
@@ -309,12 +345,15 @@ impl SkycraftOrbApp {
             last_esc_press: None,
             confirm_shown_at: None,
             pending_confirm: None,
+            capture_excluded: false,
         }
     }
 
     fn push_log(&mut self, msg: impl Into<String>) {
         let ts = Local::now().format("%H:%M:%S");
-        self.logs.push(format!("[{ts}] {}", msg.into()));
+        let entry = format!("[{ts}] {}", msg.into());
+        append_persistent_log(&entry);
+        self.logs.push(entry);
         if self.logs.len() > 120 {
             self.logs.drain(0..30);
         }
@@ -371,11 +410,11 @@ impl SkycraftOrbApp {
         self.active_run_id = self.active_run_id.wrapping_add(1);
         let run_id = self.active_run_id;
         self.last_transcript = goal.clone();
-        // Keep mic armed during execution ONLY when Headset Barge-in / Mid-Task Steering is enabled
-        let keep_mic_for_steering =
-            self.barge_in_headset.load(Ordering::Relaxed) && self.model_ready && !self.user_muted;
+        // Continuous listening during Thinking/Acting: keep mic armed for live stop/steering
+        // (anti-eco still protects TTS playback via `tts_speaking` + WASAPI loopback guard).
+        let keep_mic_armed = self.model_ready && !self.user_muted;
         self.listening_enabled
-            .store(keep_mic_for_steering, Ordering::SeqCst);
+            .store(keep_mic_armed, Ordering::SeqCst);
         self.agent_acting.store(false, Ordering::SeqCst);
         self.steering_queue.clear();
         // Fork an isolated generation guard so any older in-flight run stays permanently killed
@@ -401,7 +440,7 @@ impl SkycraftOrbApp {
 
         self.rt.spawn(async move {
             agent::run_goal(
-                run_id, goal, provider, 12, memory, run_guard, acting, options, tx, egui_ctx,
+                run_id, goal, provider, 14, memory, run_guard, acting, options, tx, egui_ctx,
             )
             .await;
         });
@@ -550,15 +589,13 @@ impl SkycraftOrbApp {
                             continue;
                         }
                     }
-                    // Mid-Task Steering when agent is actively running
+                    // Continuous Mid-Task Steering & instant Voice Stop while agent is running
                     if self.is_agent_busy() {
-                        if self.barge_in_headset.load(Ordering::Relaxed) {
-                            if agent::is_barge_in_stop_word(&text) {
-                                self.abort_everything("Tarefa interrompida por voz (barge-in).");
-                            } else {
-                                self.steering_queue.push(text.clone());
-                                self.push_log(format!("[Steering voz] \"{text}\""));
-                            }
+                        if agent::is_barge_in_stop_word(&text) {
+                            self.abort_everything("Tarefa interrompida por voz.");
+                        } else {
+                            self.steering_queue.push(text.clone());
+                            self.push_log(format!("[Steering voz] \"{text}\""));
                         }
                         continue;
                     }
@@ -1044,7 +1081,7 @@ impl SkycraftOrbApp {
                                 RichText::new("Modelo Duplo (Rápido + Planner)").size(10.5),
                             )
                             .on_hover_text(
-                                "Conversa usa Hydrogen Low; tarefas visuais escalam para Hydrogen Med / Neon Med",
+                                "Conversa usa Hydrogen Low; tarefas visuais usam Hydrogen Med / Neon Med / Neon Extra",
                             )
                             .changed()
                         {
@@ -1059,6 +1096,15 @@ impl SkycraftOrbApp {
                     ui.add_space(4.0);
                 }
 
+                if self.provider == ProviderKind::DirectApi {
+                    ui.label(
+                        RichText::new(direct_api::active_summary())
+                            .size(10.0)
+                            .color(Color32::from_rgb(135, 220, 175)),
+                    );
+                    ui.add_space(4.0);
+                }
+
                 if self.provider == ProviderKind::LocalOllama {
                     let cfg = ollama::current_config();
                     ui.label(
@@ -1069,13 +1115,46 @@ impl SkycraftOrbApp {
                     ui.add_space(4.0);
                 }
 
+                // Native Browser CDP (50ms real DOM control) status & launcher
+                ui.horizontal(|ui| {
+                    let cdp_up = browser_cdp::is_cdp_available();
+                    ui.label(
+                        RichText::new(if cdp_up {
+                            format!("CDP DOM: Conectado (porta {})", browser_cdp::cdp_port())
+                        } else {
+                            "CDP DOM: Opcional (Chrome/Edge rápido)".to_string()
+                        })
+                        .size(10.0)
+                        .color(if cdp_up {
+                            Color32::from_rgb(135, 220, 175)
+                        } else {
+                            Color32::from_rgb(155, 165, 185)
+                        }),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .button(RichText::new("Abrir Navegador CDP").size(10.0))
+                            .on_hover_text(
+                                "Abre Chrome/Edge com perfil persistente e DOM em 50ms (LinkedIn, YouTube, formulários)",
+                            )
+                            .clicked()
+                        {
+                            match browser_cdp::launch_browser_with_cdp() {
+                                Ok(msg) => self.push_log(msg),
+                                Err(e) => self.push_log(format!("Erro CDP: {e}")),
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+
                 // Sky / Freefall parity toggles
                 ui.horizontal_wrapped(|ui| {
                     let mut barge = self.barge_in_headset.load(Ordering::Relaxed);
                     if ui
-                        .checkbox(&mut barge, RichText::new("Barge-in (Fone)").size(10.5))
+                        .checkbox(&mut barge, RichText::new("Barge-in TTS").size(10.5))
                         .on_hover_text(
-                            "Mantém microfone ativo com fone para interromper ('para') ou redirecionar tarefas ao vivo",
+                            "Escuta contínua já fica ativa pensando/agindo (com supressão de eco WASAPI); marque para também interromper enquanto a bolinha fala",
                         )
                         .changed()
                     {
@@ -1225,6 +1304,9 @@ impl eframe::App for SkycraftOrbApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        if !self.capture_excluded {
+            self.capture_excluded = crate::win_hooks::exclude_own_windows_from_capture();
+        }
         self.poll_events(ctx);
         // Smooth 60 FPS orb animation
         ctx.request_repaint_after(Duration::from_millis(16));
@@ -1252,5 +1334,29 @@ fn truncate(s: &str, max: usize) -> String {
         s.to_string()
     } else {
         format!("{}...", s.chars().take(max).collect::<String>())
+    }
+}
+
+/// Appends diagnostic lines to `%LOCALAPPDATA%\skycraft\skycraft.log` (capped at ~256 KB)
+/// so voice transcripts, routing decisions, and errors can always be audited after a session.
+fn append_persistent_log(line: &str) {
+    use std::io::Write;
+    let base = std::env::var("LOCALAPPDATA")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|_| std::env::temp_dir());
+    let dir = base.join("skycraft");
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("skycraft.log");
+    if let Ok(meta) = std::fs::metadata(&path)
+        && meta.len() > 262_144
+    {
+        let _ = std::fs::write(&path, "");
+    }
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        let _ = writeln!(f, "{line}");
     }
 }

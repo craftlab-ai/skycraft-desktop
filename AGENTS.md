@@ -17,6 +17,7 @@ Agente desktop de voz e controle de computador **100% em Rust** para Windows (`e
   - Nunca usar `cmd.status()` bloqueante na thread de áudio ou segurar `Mutex` durante `spawn()` de CLI.
   - Todo subprocesso CLI deve usar `CREATE_NO_WINDOW`, `kill_on_drop(true)`, timeout e cancelamento via `tokio::select!`.
   - Toda coordenada de mouse deve ser validada contra `win_hooks::virtual_screen_bounds()` (multi-monitor).
+- **Merges Pequenos e Atômicos (Small PRs / Entrega Incremental):** Cada branch, PR ou merge deve resolver **apenas 1 problema ou fatia funcional** (proibido *Big Bang Merge*, *Mega-PR* ou misturar feature + refatoração + bugfix). Alvo: ≤ 3–5 arquivos de código e ≤ 200–300 linhas; acima de ~400 linhas ou > 6 arquivos, fatiar antes em merges sequenciais menores e independentes (detalhes em `.agents/rules/small-merges.md`).
 - **Whisper (`candle`):** Sempre preencher silêncio no PCM *antes* de `pcm_to_mel` e passar `&tokens` completo em `decoder.forward`.
 
 ## Comandos de Verificação (Obrigatório antes de concluir)
@@ -32,7 +33,7 @@ Agente desktop de voz e controle de computador **100% em Rust** para Windows (`e
 - Andamento e decisões: `STATUS.md`
 - Histórico de bugs e correções: `docs/BUGS_E_CORRECOES.md`
 - Roadmap técnico: `docs/ROADMAP_E_CRITICOS.md` e `docs/ANALISE_FREEFALL_VS_SKYCRAFT.md`
-- Regras modulares: `.agents/rules/win32-audio.md` e `.agents/rules/privacy-safety.md`
+- Regras modulares: `.agents/rules/small-merges.md`, `.agents/rules/win32-audio.md` e `.agents/rules/privacy-safety.md`
 - Guardrails mecânicos: `.agents/hooks.json`, `scripts/hook_guard.ps1`, `.githooks/pre-commit` e `.github/workflows/ci.yml`
 - Skill local de release: `.agents/skills/release-skycraft/SKILL.md`
 - Ao encerrar qualquer entrega ou bugfix, atualize `STATUS.md` e `docs/BUGS_E_CORRECOES.md`.

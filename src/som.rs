@@ -9,7 +9,7 @@ use crate::ui_tree::UiNode;
 use image::{Rgb, RgbImage};
 use serde::Serialize;
 
-const MAX_SOM_MARKS: usize = 36;
+const MAX_SOM_MARKS: usize = 60;
 
 #[derive(Debug, Clone, Serialize)]
 pub struct SomMark {

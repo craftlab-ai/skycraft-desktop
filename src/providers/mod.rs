@@ -1,11 +1,12 @@
 pub mod antigravity;
 pub mod claude;
 pub mod codex;
+pub mod direct_api;
 pub mod gemini;
 pub mod ollama;
 
 use crate::capture::CapturedFrame;
-use crate::control::{AgentDecision, DesktopAction};
+use crate::control::{AgentDecision, CoordMap, CoordSpace, DesktopAction};
 use crate::safety::SafetyGuard;
 use crate::ui_tree::UiSnapshot;
 use anyhow::{Context, Result, anyhow};
@@ -18,6 +19,7 @@ use tokio::time::{Duration, timeout};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProviderKind {
     Antigravity,
+    DirectApi,
     Claude,
     Codex,
     Gemini,
@@ -25,8 +27,9 @@ pub enum ProviderKind {
 }
 
 impl ProviderKind {
-    pub const ALL: [ProviderKind; 5] = [
+    pub const ALL: [ProviderKind; 6] = [
         ProviderKind::Antigravity,
+        ProviderKind::DirectApi,
         ProviderKind::Claude,
         ProviderKind::Codex,
         ProviderKind::Gemini,
@@ -35,7 +38,8 @@ impl ProviderKind {
 
     pub fn label(self) -> &'static str {
         match self {
-            ProviderKind::Antigravity => "Hydrogen (AGY)",
+            ProviderKind::Antigravity => "Antigravity (AGY)",
+            ProviderKind::DirectApi => "API Direta (1-2s)",
             ProviderKind::Claude => "Claude",
             ProviderKind::Codex => "Codex (ChatGPT)",
             ProviderKind::Gemini => "Gemini",
@@ -46,6 +50,7 @@ impl ProviderKind {
     pub fn binary_name(self) -> &'static str {
         match self {
             ProviderKind::Antigravity => "agy",
+            ProviderKind::DirectApi => "direct-api",
             ProviderKind::Claude => "claude",
             ProviderKind::Codex => "codex",
             ProviderKind::Gemini => "gemini",
@@ -59,6 +64,7 @@ impl ProviderKind {
 
     pub fn is_available(self) -> bool {
         match self {
+            ProviderKind::DirectApi => direct_api::is_configured(),
             ProviderKind::LocalOllama => ollama::is_local_server_reachable(),
             _ => self.detect_binary().is_some(),
         }
@@ -67,6 +73,9 @@ impl ProviderKind {
     pub fn install_hint(self) -> &'static str {
         match self {
             ProviderKind::Antigravity => "Antigravity CLI (`agy`) usando Gemini Hydrogen / Neon",
+            ProviderKind::DirectApi => {
+                "Defina GEMINI_API_KEY ou OPENAI_API_KEY nas variáveis de ambiente do Windows (1-2s inline)"
+            }
             ProviderKind::Claude => "Instale o Claude Code CLI e rode `claude login`",
             ProviderKind::Codex => "Instale via `npm i -g @openai/codex` e rode `codex login`",
             ProviderKind::Gemini => "Instale via `npm i -g @google/gemini-cli` e rode `gemini`",
@@ -87,9 +96,11 @@ pub struct StepContext<'a> {
     pub open_windows: &'a [String],
     pub suggested_apps: &'a [String],
     pub som_table: &'a str,
+    pub cdp_dom_table: &'a str,
     pub ring_summary: Option<&'a str>,
     pub steering_notes: &'a [String],
     pub no_change_streak: usize,
+    pub is_complex_task: bool,
 }
 
 /// Full Antigravity Power Mode: lets `agy.exe` use its entire native toolset
@@ -114,7 +125,7 @@ pub async fn request_antigravity_full(
     };
 
     let prompt = format!(
-        r#"Você é o Skycraft rodando com o poder completo do Antigravity (navegador autônomo, pesquisa web, skills, MCPs e base de conhecimento do Gemini).
+        r#"Você é o Skycraft rodando no Windows do usuário com o poder completo do Antigravity (terminal local, navegador autônomo, pesquisa web, skills, MCPs e base de conhecimento do Gemini).
 HISTÓRICO RECENTE DA CONVERSA POR VOZ:
 {hist}
 
@@ -122,13 +133,15 @@ PEDIDO DO USUÁRIO POR VOZ:
 "{goal}"
 
 INSTRUÇÕES:
-1. Use livremente suas ferramentas nativas do Antigravity (incluindo o navegador autônomo `browser_subagent`, `open_browser_url`, `search_web`, leitura/escrita de arquivos, skills e MCPs) para resolver o pedido por completo.
-2. Responda em português do Brasil de forma natural, direta e curta (no máximo 3 frases, sem markdown pesado), pois sua resposta será falada em voz alta pela bolinha do Skycraft."#
+1. AÇÕES VISÍVEIS NO WINDOWS (CRÍTICO): Quando o usuário pedir para ABRIR um site, vídeo, YouTube, rede social, aplicativo, pasta ou arquivo para ele ver/usar no PC, execute IMEDIATAMENTE via `run_command` no PowerShell `Start-Process "<url_ou_app>"` (ex.: `Start-Process "https://www.youtube.com"` ou `Start-Process "notepad"`) para abrir VISIVELMENTE na tela real do Windows. NUNCA use apenas `browser_subagent` ou `open_browser_url` (que rodam ocultos) para atender pedidos de "abrir X".
+2. Para pesquisas, resumos, leitura de páginas, arquivos, código, skills e MCPs, use livremente suas ferramentas nativas (`search_web`, `browser_subagent`, `run_command`, leitura/escrita de arquivos, skills e MCPs) para resolver o pedido por completo.
+3. Responda em português do Brasil de forma natural, direta e curta (no máximo 3 frases, sem markdown pesado), pois sua resposta será falada em voz alta pela bolinha do Skycraft."#
     );
 
     let fast_model = antigravity::select_model_for_turn(
         antigravity::dual_routing_enabled(),
         antigravity::current_model(),
+        false,
         false,
         1,
         0,
@@ -168,6 +181,8 @@ Responda APENAS o JSON."#
 
     let raw = if provider == ProviderKind::LocalOllama {
         ollama::invoke(&prompt, None, guard).await?
+    } else if provider == ProviderKind::DirectApi {
+        direct_api::invoke(&prompt, None, guard).await?
     } else {
         let binary = provider.detect_binary().ok_or_else(|| {
             anyhow!(
@@ -181,6 +196,7 @@ Responda APENAS o JSON."#
                 let fast_model = antigravity::select_model_for_turn(
                     antigravity::dual_routing_enabled(),
                     antigravity::current_model(),
+                    false,
                     false,
                     1,
                     0,
@@ -198,7 +214,7 @@ Responda APENAS o JSON."#
             ProviderKind::Claude => claude::invoke(&binary, &prompt, None, guard).await?,
             ProviderKind::Codex => codex::invoke(&binary, &prompt, None, guard).await?,
             ProviderKind::Gemini => gemini::invoke(&binary, &prompt, None, guard).await?,
-            ProviderKind::LocalOllama => unreachable!(),
+            ProviderKind::DirectApi | ProviderKind::LocalOllama => unreachable!(),
         }
     };
 
@@ -218,12 +234,18 @@ pub async fn request_next_action_streaming<F>(
 where
     F: FnMut(DesktopAction) -> bool,
 {
-    let prompt = build_agent_prompt(ctx);
+    let prompt = build_agent_prompt(ctx, provider);
     let img = Some(ctx.frame.path.as_path());
     let mut streamed_count = 0usize;
+    let frame_resized = ctx.frame.image_width != ctx.frame.screen_width
+        || ctx.frame.image_height != ctx.frame.screen_height
+        || ctx.frame.monitor_x != 0
+        || ctx.frame.monitor_y != 0;
 
     let raw = if provider == ProviderKind::LocalOllama {
         ollama::invoke(&prompt, img, guard).await?
+    } else if provider == ProviderKind::DirectApi {
+        direct_api::invoke(&prompt, img, guard).await?
     } else {
         let binary = provider.detect_binary().ok_or_else(|| {
             anyhow!(
@@ -238,6 +260,7 @@ where
                     antigravity::dual_routing_enabled(),
                     antigravity::current_model(),
                     true,
+                    ctx.is_complex_task,
                     ctx.step_index,
                     ctx.no_change_streak,
                 );
@@ -260,7 +283,28 @@ where
                                 streaming_halted = true;
                                 break;
                             }
-                            if on_stream_action(act) {
+                            // If frame is scaled and coord_space wasn't declared before `actions`,
+                            // halt streaming on raw (x,y) actions so final JSON resolves space accurately.
+                            if act.uses_xy_coords()
+                                && frame_resized
+                                && extractor.coord_space().is_none()
+                            {
+                                streaming_halted = true;
+                                break;
+                            }
+                            let space = extractor.coord_space().unwrap_or(CoordSpace::Screen);
+                            let mapped = act.remap_coords(
+                                space,
+                                CoordMap {
+                                    screen_w: ctx.frame.screen_width,
+                                    screen_h: ctx.frame.screen_height,
+                                    image_w: ctx.frame.image_width,
+                                    image_h: ctx.frame.image_height,
+                                    monitor_x: ctx.frame.monitor_x,
+                                    monitor_y: ctx.frame.monitor_y,
+                                },
+                            );
+                            if on_stream_action(mapped) {
                                 streamed_count += 1;
                             } else {
                                 streaming_halted = true;
@@ -274,14 +318,14 @@ where
             ProviderKind::Claude => claude::invoke(&binary, &prompt, img, guard).await?,
             ProviderKind::Codex => codex::invoke(&binary, &prompt, img, guard).await?,
             ProviderKind::Gemini => gemini::invoke(&binary, &prompt, img, guard).await?,
-            ProviderKind::LocalOllama => unreachable!(),
+            ProviderKind::DirectApi | ProviderKind::LocalOllama => unreachable!(),
         }
     };
 
     Ok((parse_decision(&raw)?, streamed_count))
 }
 
-pub fn build_agent_prompt(ctx: &StepContext<'_>) -> String {
+pub fn build_agent_prompt(ctx: &StepContext<'_>, provider: ProviderKind) -> String {
     let ui_json = serde_json::to_string(&ctx.ui_snapshot.elements).unwrap_or_else(|_| "[]".into());
     let history_block = if ctx.history.is_empty() {
         "Nenhuma ação executada ainda.".to_string()
@@ -306,6 +350,14 @@ pub fn build_agent_prompt(ctx: &StepContext<'_>) -> String {
             ctx.som_table
         )
     };
+    let cdp_block = if ctx.cdp_dom_table.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "\nDOM REAL DO NAVEGADOR VIA CDP (PREFIRA SEMPRE `browser_click` / `browser_type` / `browser_navigate` — 50ms e 99% de precisão):\n{}\n",
+            ctx.cdp_dom_table
+        )
+    };
     let ring_block = ctx
         .ring_summary
         .map(|s| format!("\n{s}\n"))
@@ -318,33 +370,56 @@ pub fn build_agent_prompt(ctx: &StepContext<'_>) -> String {
             ctx.steering_notes.join("\n")
         )
     };
+    let vision_instruction = match provider {
+        ProviderKind::Antigravity => format!(
+            "VISÃO REAL DA TELA E CONTROLE DIRETO (CRÍTICO): Você está no modo de controle direto do desktop do usuário. NUNCA tente controlar a tela via ferramentas MCP externas nem use `browser_subagent` oculto aqui — devolva SEMPRE ações no JSON `actions` abaixo! Se precisar enxergar vídeos, botões, menus, posts (YouTube, LinkedIn, Gmail, documentos, Explorador de Arquivos), badges Set-of-Marks `[id]`, ler o que está na tela ou se o passo anterior não mudou a tela (falhas consecutivas: {}), CHAME `view_file` (ou `read_file`) no arquivo `{}` ANTES de montar o JSON. Nunca chute coordenadas no escuro.",
+            ctx.no_change_streak,
+            ctx.frame.path.display()
+        ),
+        ProviderKind::Claude => format!(
+            "VISÃO REAL DA TELA (CRÍTICO): Sempre que precisar enxergar o conteúdo visual da tela, ler texto, usar badges `[id]` ou clicar em elemento ausente da lista UIA, chame a ferramenta `Read` no arquivo `{}` antes de responder o JSON.",
+            ctx.frame.path.display()
+        ),
+        ProviderKind::Gemini => format!(
+            "VISÃO REAL DA TELA: Caso tenha ferramenta de leitura de imagem/arquivo, inspecione `{}` sempre que o alvo não estiver explícito na lista UIA acima.",
+            ctx.frame.path.display()
+        ),
+        ProviderKind::DirectApi | ProviderKind::Codex | ProviderKind::LocalOllama => {
+            "VISÃO REAL DA TELA: A imagem do screenshot já está anexada diretamente neste turno — inspecione-a antes de clicar ou responder.".to_string()
+        }
+    };
 
     format!(
         r#"Você é o Skycraft, um agente desktop preciso rodando no Windows.
 OBJETIVO DO USUÁRIO: {goal}
 PASSO ATUAL: {step}/{max_steps}
-RESOLUÇÃO REAL DA TELA: {sw}x{sh} pixels (todas as coordenadas x,y DEVEM estar na resolução real da tela).
+RESOLUÇÃO REAL DA TELA: {sw}x{sh} pixels (origem monitor: {mx},{my}).
+RESOLUÇÃO DA IMAGEM JPEG DO SCREENSHOT: {iw}x{ih} pixels.
 JANELA ATIVA: "{window}"
 JANELAS ABERTAS: {open_windows}
 APPS INSTALADOS RELEVANTES: {suggested_apps}
 SCREENSHOT ATUAL: {img_path}{ring_block}{steering_block}
+{vision_instruction}
 
-ELEMENTOS INTERATIVOS DETECTADOS (Windows UI Automation — coordenadas x,y exatas na tela):
-{ui_json}{som_block}
+ELEMENTOS INTERATIVOS DETECTADOS (Windows UI Automation — coordenadas x,y JÁ na resolução real da tela):
+{ui_json}{som_block}{cdp_block}
 
 HISTÓRICO DE AÇÕES JÁ EXECUTADAS:
 {history}
 
 INSTRUÇÕES OBRIGATÓRIAS:
-1. Se o usuário estiver apenas conversando ou fazendo uma pergunta, responda imediatamente com:
-   {{"thought": "conversa", "actions": [{{"type": "reply", "message": "sua resposta curta e natural em português"}}]}}
-2. Para abrir ou trocar de aplicativo, USE SEMPRE `launch_app` ou `focus_window` (NUNCA aperte Win+R ou clique no Menu Iniciar!). Você PODE e DEVE agrupar uma SEQUÊNCIA de ações rápidas em `actions` no mesmo turno (ex: `launch_app`, `wait` 600ms, digitar texto ou `ui_click`, e terminar com `done`). Isso torna a execução 5x mais rápida!
+1. Se o usuário estiver apenas conversando ou perguntando sobre o que aparece na tela (ex.: "lê isso", "o que tá escrito"), responda de forma curta e natural em português usando `reply`:
+   {{"thought": "conversa/leitura", "coord_space": "screen", "actions": [{{"type": "reply", "message": "sua resposta curta e natural em português"}}]}}
+2. VELOCIDADE EM 1 TURNO (CRÍTICO): Para abrir sites use `browser_navigate` (se CDP ativo) ou `open_url` (ex.: `"https://www.linkedin.com"`, `"https://www.youtube.com"`, `"https://docs.google.com"` — abre direto no navegador real!), e para apps/Explorador de Arquivos use `launch_app` ou `focus_window` (NUNCA Win+R/Menu Iniciar). Quando o pedido puder ser concluído neste turno (ex.: abrir um vídeo/link, abrir um site, clicar num botão, rolar, digitar e dar Enter), INCLUA {{"type": "done", "message": "resumo curto"}} NO FINAL do mesmo array `actions` (ex.: `[click, wait 700ms, done]` ou `[open_url, wait 1000ms, done]`)! O Skycraft verifica automaticamente se a tela mudou antes de concluir — isso elimina o Passo 2 redundante e deixa a execução 2x mais rápida. Só omita `done` quando precisar ver a nova tela para continuar um fluxo multi-etapas (ex.: entrar no LinkedIn e depois clicar em publicar).
 3. Se o usuário pedir para APENAS MOSTRAR, EXPLICAR ou GUIAR onde fica algo ("me mostra onde clicar", "me guia", "destaca na tela"), use `annotate_box`, `annotate_arrow` ou `annotate_label` (Modo Guia sem clicar!) e finalize com `done`.
-4. Se alguma ação for de risco (enviar mensagem/e-mail, apagar arquivo, fechar app com Alt+F4, comprar/pagar), defina `"needs_confirmation": true` e `"confirm_prompt": "descrição curta do que vai fazer"`.
-5. Prefira sempre `som_click` (quando houver badges Set-of-Marks `[id]`) ou coordenadas exatas (x, y) de UI Automation acima quando disponíveis.
+4. Se alguma ação for de risco (clicar em Publicar/Enviar mensagem/e-mail, apagar arquivo, fechar app com Alt+F4, comprar/pagar), defina `"needs_confirmation": true` e `"confirm_prompt": "descrição curta do que vai fazer"`. (Apenas redigir/preencher o texto num post ou documento NÃO precisa de confirmação até o clique final de publicar/enviar.)
+5. ESCALA DE COORDENADAS (`coord_space` — MUITO IMPORTANTE):
+   - Prefira sempre `som_click` (badges `[id]`), `ui_click`/`ui_type` (nome exato UIA), ou coordenadas (x, y) da lista UIA acima com `"coord_space": "screen"`.
+   - Se você escolher `(x, y)` olhando visualmente os pixels da imagem JPEG ({iw}x{ih}), informe `"coord_space": "image"` (ou `"norm1000"` para 0..1000) e o Skycraft converterá automaticamente para a resolução real da tela ({sw}x{sh}) sem erro de escala!
 6. Responda EXCLUSIVAMENTE com UM objeto JSON válido (sem texto extra antes ou depois):
 {{
   "thought": "explicação curta em português",
+  "coord_space": "screen",
   "needs_confirmation": false,
   "confirm_prompt": null,
   "actions": [ <UMA OU MAIS AÇÕES EM SEQUÊNCIA> ]
@@ -354,6 +429,10 @@ AÇÕES PERMITIDAS:
 - {{"type": "reply", "message": "resposta direta falada para conversar com o usuário"}}
 - {{"type": "launch_app", "query": "nome do app instalado (abre ou foca instantaneamente via índice local)"}}
 - {{"type": "focus_window", "target": "título ou nome do processo de uma janela já aberta"}}
+- {{"type": "open_url", "url": "https://www.linkedin.com (abre qualquer URL visivelmente no navegador real do Windows)"}}
+- {{"type": "browser_click", "id": 1}}
+- {{"type": "browser_type", "id": 1, "text": "texto completo com acentos", "press_enter": false}}
+- {{"type": "browser_navigate", "url": "https://www.linkedin.com"}}
 - {{"type": "som_click", "id": 1}}
 - {{"type": "ui_click", "name": "nome exato do botão/aba na lista de UI Automation (clica sem mover mouse)"}}
 - {{"type": "ui_type", "name": "nome exato do campo na lista de UI Automation", "text": "texto"}}
@@ -375,14 +454,20 @@ AÇÕES PERMITIDAS:
         max_steps = ctx.max_steps,
         sw = ctx.frame.screen_width,
         sh = ctx.frame.screen_height,
+        mx = ctx.frame.monitor_x,
+        my = ctx.frame.monitor_y,
+        iw = ctx.frame.image_width,
+        ih = ctx.frame.image_height,
         window = ctx.ui_snapshot.active_window,
         open_windows = open_windows_block,
         suggested_apps = apps_block,
         img_path = ctx.frame.path.display(),
         ring_block = ring_block,
         steering_block = steering_block,
+        vision_instruction = vision_instruction,
         ui_json = ui_json,
         som_block = som_block,
+        cdp_block = cdp_block,
         history = history_block,
     )
 }
@@ -571,6 +656,7 @@ pub struct StreamingActionExtractor {
     actions_array_start: Option<usize>,
     scan_cursor: usize,
     halted_for_confirmation: bool,
+    detected_coord_space: Option<CoordSpace>,
 }
 
 impl StreamingActionExtractor {
@@ -580,7 +666,12 @@ impl StreamingActionExtractor {
             actions_array_start: None,
             scan_cursor: 0,
             halted_for_confirmation: false,
+            detected_coord_space: None,
         }
+    }
+
+    pub fn coord_space(&self) -> Option<CoordSpace> {
+        self.detected_coord_space
     }
 
     pub fn push_chunk(&mut self, chunk: &str) -> Vec<DesktopAction> {
@@ -593,6 +684,15 @@ impl StreamingActionExtractor {
         if compact_check.contains("\"needs_confirmation\":true") {
             self.halted_for_confirmation = true;
             return Vec::new();
+        }
+        if self.detected_coord_space.is_none() {
+            if compact_check.contains("\"coord_space\":\"image\"") {
+                self.detected_coord_space = Some(CoordSpace::Image);
+            } else if compact_check.contains("\"coord_space\":\"norm1000\"") {
+                self.detected_coord_space = Some(CoordSpace::Norm1000);
+            } else if compact_check.contains("\"coord_space\":\"screen\"") {
+                self.detected_coord_space = Some(CoordSpace::Screen);
+            }
         }
 
         if self.actions_array_start.is_none()
@@ -790,5 +890,21 @@ mod tests {
         let chunk = r#"{"thought":"fechar","needs_confirmation":true,"actions":[{"type":"hotkey","keys":["alt","f4"]}]}"#;
         let out = ext.push_chunk(chunk);
         assert!(out.is_empty(), "must halt streaming when needs_confirmation is true");
+    }
+
+    #[test]
+    fn streaming_action_extractor_and_parser_detect_coord_space() {
+        let mut ext = StreamingActionExtractor::new();
+        let out = ext.push_chunk(
+            r#"{"thought":"clicar","coord_space":"image","needs_confirmation":false,"actions":[{"type":"click","x":640,"y":360}]}"#,
+        );
+        assert_eq!(ext.coord_space(), Some(CoordSpace::Image));
+        assert_eq!(out.len(), 1);
+
+        let parsed = parse_decision(
+            r#"{"thought":"ok","coord_space":"norm1000","actions":[{"type":"click","x":500,"y":500}]}"#,
+        )
+        .expect("should parse coord_space");
+        assert_eq!(parsed.coord_space, CoordSpace::Norm1000);
     }
 }

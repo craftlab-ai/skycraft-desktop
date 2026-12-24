@@ -134,6 +134,8 @@ impl SafetyGuard {
             DesktopAction::TypeText { text, .. } => detect_destructive_text(text),
             DesktopAction::UiType { name, text } => detect_destructive_text(text)
                 .map(|msg| format!("{msg} no campo \"{name}\"")),
+            DesktopAction::BrowserType { id, text, .. } => detect_destructive_text(text)
+                .map(|msg| format!("{msg} no campo CDP [{id}]")),
             DesktopAction::UiClick { name } => {
                 let l = normalize_pt(name);
                 let risky_buttons = [

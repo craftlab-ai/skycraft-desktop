@@ -6,6 +6,7 @@ use hf_hub::{Repo, RepoType, api::sync::Api};
 use tokenizers::Tokenizer;
 
 pub struct LocalWhisper {
+    model_id: String,
     model: m::model::Whisper,
     tokenizer: Tokenizer,
     config: Config,
@@ -19,13 +20,29 @@ pub struct LocalWhisper {
 }
 
 impl LocalWhisper {
-    /// Downloads (first run only, cached in ~/.cache/huggingface) and loads `openai/whisper-tiny`
-    /// for 2x-3x faster CPU transcription in Portuguese.
+    /// Loads `openai/whisper-base` by default (significantly higher Portuguese accuracy than `tiny`,
+    /// override via `SKYCRAFT_WHISPER_MODEL=tiny|base|small`), falling back cleanly to `whisper-tiny`.
     pub fn load() -> Result<Self> {
+        let preferred = resolve_whisper_repo_id();
+        match Self::load_repo(&preferred) {
+            Ok(w) => Ok(w),
+            Err(primary_err) if preferred != "openai/whisper-tiny" => {
+                Self::load_repo("openai/whisper-tiny")
+                    .map_err(|fallback_err| anyhow!("{primary_err} (fallback tiny: {fallback_err})"))
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn load_repo(repo_id: &str) -> Result<Self> {
         let device = Device::Cpu;
         let api = Api::new().context("Falha ao iniciar HuggingFace Hub API")?;
         let repo = api.repo(Repo::with_revision(
-            "openai/whisper-tiny".to_string(),
+            repo_id.to_string(),
             RepoType::Model,
             "main".to_string(),
         ));
@@ -67,6 +84,7 @@ impl LocalWhisper {
         let eot_token = token_id(m::EOT_TOKEN)?;
 
         Ok(Self {
+            model_id: repo_id.to_string(),
             model,
             tokenizer,
             config,
@@ -82,7 +100,12 @@ impl LocalWhisper {
 
     /// Transcribes a 16 kHz mono f32 PCM utterance into Portuguese text.
     pub fn transcribe_pt(&mut self, pcm_16k: &[f32]) -> Result<String> {
-        if pcm_16k.len() < 4000 {
+        if pcm_16k.len() < 2400 {
+            return Ok(String::new());
+        }
+
+        let cleaned_pcm = preprocess_pcm_16k(pcm_16k);
+        if cleaned_pcm.len() < 2400 {
             return Ok(String::new());
         }
 
@@ -90,8 +113,8 @@ impl LocalWhisper {
         // so silence becomes true silence in log-mel space instead of 0.0 noise.
         let target_samples = m::CHUNK_LENGTH * m::SAMPLE_RATE;
         let mut padded_pcm = vec![0.0_f32; target_samples];
-        let copy_len = pcm_16k.len().min(target_samples);
-        padded_pcm[..copy_len].copy_from_slice(&pcm_16k[..copy_len]);
+        let copy_len = cleaned_pcm.len().min(target_samples);
+        padded_pcm[..copy_len].copy_from_slice(&cleaned_pcm[..copy_len]);
 
         let mel = audio::pcm_to_mel(&self.config, &padded_pcm, &self.mel_filters);
         let n_mels = self.config.num_mel_bins;
@@ -115,7 +138,7 @@ impl LocalWhisper {
             self.no_timestamps_token,
         ];
         let mut generated: Vec<u32> = Vec::new();
-        let max_decode_steps = 80;
+        let max_decode_steps = 64;
         let mut repeat_count = 0usize;
         let mut last_tok: Option<u32> = None;
 
@@ -183,27 +206,116 @@ fn detect_ngram_cycle(tokens: &[u32]) -> Option<usize> {
     None
 }
 
+fn resolve_whisper_repo_id() -> String {
+    match std::env::var("SKYCRAFT_WHISPER_MODEL")
+        .unwrap_or_default()
+        .trim()
+        .to_lowercase()
+        .as_str()
+    {
+        "tiny" | "openai/whisper-tiny" => "openai/whisper-tiny".to_string(),
+        "small" | "openai/whisper-small" => "openai/whisper-small".to_string(),
+        "base" | "openai/whisper-base" | "" => "openai/whisper-base".to_string(),
+        other => other.to_string(),
+    }
+}
+
+/// Removes DC offset and gently normalizes quiet laptop-mic speech before Whisper log-mel
+/// (capped at +21.5 dB so silence/ambient hiss is never amplified into hallucinations).
+fn preprocess_pcm_16k(pcm: &[f32]) -> Vec<f32> {
+    if pcm.is_empty() {
+        return Vec::new();
+    }
+    let mean = pcm.iter().copied().sum::<f32>() / pcm.len() as f32;
+    let mut out: Vec<f32> = pcm.iter().map(|&s| s - mean).collect();
+    let peak = out.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+    if peak > 0.004 && peak < 0.75 {
+        let gain = (0.75 / peak).min(12.0);
+        for s in &mut out {
+            *s = (*s * gain).clamp(-1.0, 1.0);
+        }
+    }
+    out
+}
+
+/// Strips Whisper non-speech bracket/paren/star/music annotations (`[MÚSICA DE FUNDO]`,
+/// `(risos)`, `*tosse*`, `♪`) before hallucination filtering.
+fn strip_whisper_annotations(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    let mut in_star = false;
+    for ch in input.chars() {
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' if bracket_depth > 0 => bracket_depth -= 1,
+            '(' => paren_depth += 1,
+            ')' if paren_depth > 0 => paren_depth -= 1,
+            '*' => in_star = !in_star,
+            '♪' | '♫' => {}
+            _ if bracket_depth == 0 && paren_depth == 0 && !in_star => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn clean_transcript(raw: &str) -> String {
-    let trimmed = raw.trim();
-    if trimmed.len() < 3 {
+    let cleaned = strip_whisper_annotations(raw);
+    let trimmed = cleaned.trim();
+    if trimmed.len() < 2 {
         return String::new();
     }
     let lower = trimmed.to_lowercase();
-    // Filter common Whisper hallucinations on background noise/silence
-    let hallucinations = [
-        "obrigado.",
+    let stripped_punct = lower
+        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .trim();
+    if stripped_punct.len() < 2 {
+        return String::new();
+    }
+    // Filter common Whisper PT-BR hallucinations & non-verbal fillers on background noise/music
+    let exact_noise = [
         "obrigado",
-        "obrigada.",
         "obrigada",
+        "obrigado por assistir",
+        "obrigada por assistir",
         "legendas pela comunidade",
+        "legendas por",
         "amara.org",
         "inscreva-se",
-        "[música]",
-        "(música)",
+        "inscreva-se no canal",
         "música",
-        "...",
+        "musica",
+        "música de fundo",
+        "musica de fundo",
+        "aplausos",
+        "risos",
+        "silêncio",
+        "silencio",
+        "hmm",
+        "hmmm",
+        "hm",
+        "hum",
+        "humm",
+        "uhm",
+        "ahm",
+        "mhm",
+        "shh",
+        "ah",
+        "eh",
+        "uh",
+        "oh",
     ];
-    if hallucinations.iter().any(|h| lower == *h) {
+    if exact_noise.contains(&stripped_punct) {
+        return String::new();
+    }
+    let phrase_noise = [
+        "legendas pela comunidade",
+        "amara.org",
+        "obrigado por assistir",
+        "inscreva-se no canal",
+    ];
+    if phrase_noise.iter().any(|p| stripped_punct.contains(p)) {
         return String::new();
     }
     // Reject repetitive gibberish (e.g. "T T T T T")
@@ -345,8 +457,12 @@ mod tests {
     #[test]
     fn clean_transcript_filters_hallucinations_and_gibberish() {
         assert_eq!(clean_transcript("Obrigado."), "");
+        assert_eq!(clean_transcript("[MÚSICA DE FUNDO]"), "");
+        assert_eq!(clean_transcript("Hmm."), "");
+        assert_eq!(clean_transcript("(risos) ♪"), "");
         assert_eq!(clean_transcript("T T T T T T"), "");
         assert_eq!(clean_transcript("Abre a calculadora"), "Abre a calculadora");
+        assert_eq!(clean_transcript("Aperta no vídeo."), "Aperta no vídeo.");
     }
 
     #[test]
@@ -365,5 +481,19 @@ mod tests {
         // Truncated buffer or wrong bin count must fail safely
         assert!(parse_mel_filters_bytes(&bytes[..100], 80).is_none());
         assert!(parse_mel_filters_bytes(&bytes, 128).is_none());
+    }
+
+    #[test]
+    fn preprocess_pcm_removes_dc_and_normalizes_quiet_speech() {
+        // Quiet speech (0.02 peak) riding on a 0.05 DC bias
+        let raw: Vec<f32> = (0..1000)
+            .map(|i| 0.05 + 0.02 * (2.0 * std::f32::consts::PI * 440.0 * i as f32 / 16_000.0).sin())
+            .collect();
+        let cleaned = preprocess_pcm_16k(&raw);
+        let mean = cleaned.iter().copied().sum::<f32>() / cleaned.len() as f32;
+        let peak = cleaned.iter().map(|s| s.abs()).fold(0.0_f32, f32::max);
+        assert!(mean.abs() < 1e-4);
+        // 0.02 * 12.0 (capped gain) = 0.24
+        assert!(peak > 0.20 && peak <= 0.76);
     }
 }

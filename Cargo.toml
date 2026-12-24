@@ -1,6 +1,6 @@
 [package]
 name = "skycraft"
-version = "0.2.1"
+version = "0.2.2"
 edition = "2024"
 description = "100% Rust voice-driven floating orb desktop AI agent (Sky style + Orca subscription CLIs)"
 
@@ -25,7 +25,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "sy
 tts = "0.26"
 uiautomation = "0.18"
 which = "7"
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Media_Multimedia"] }
+windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_System_DataExchange", "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_Registry", "Win32_System_Threading", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging", "Win32_UI_Input_KeyboardAndMouse", "Win32_Media_Multimedia"] }
 xcap = "0.6"
 
 [profile.release]

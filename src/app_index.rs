@@ -586,6 +586,15 @@ fn record_launch(app_id: &str) {
     }
 }
 
+/// Opens an `http://` or `https://` URL visibly in the user's default Windows browser.
+pub fn open_url_in_browser(url: &str) -> Result<()> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err(anyhow!("URL inválida para abrir no navegador: {trimmed}"));
+    }
+    spawn_launch_target(&AppLaunchTarget::Command(trimmed.to_string()))
+}
+
 fn spawn_launch_target(target: &AppLaunchTarget) -> Result<()> {
     match target {
         AppLaunchTarget::Aumid(aumid) => {
@@ -599,18 +608,23 @@ fn spawn_launch_target(target: &AppLaunchTarget) -> Result<()> {
         }
         AppLaunchTarget::Path(path) => {
             let lower = path.to_lowercase();
-            let mut cmd = if lower.ends_with(".exe") && Path::new(path).is_file() {
-                Command::new(path)
+            let p = Path::new(path);
+            if lower.ends_with(".exe") && p.is_file() {
+                let mut cmd = Command::new(path);
+                if let Some(parent) = p.parent() {
+                    cmd.current_dir(parent);
+                }
+                cmd.spawn()
+                    .with_context(|| format!("Falha ao abrir executável ({path})"))?;
             } else {
                 // Using explorer.exe avoids cmd.exe metacharacter parsing (e.g. `&` in `.lnk` names)
-                let mut c = Command::new("explorer.exe");
-                c.arg(path);
-                c
-            };
-            #[cfg(target_os = "windows")]
-            cmd.creation_flags(CREATE_NO_WINDOW);
-            cmd.spawn()
-                .with_context(|| format!("Falha ao abrir atalho/executável ({path})"))?;
+                let mut cmd = Command::new("explorer.exe");
+                cmd.arg(path);
+                #[cfg(target_os = "windows")]
+                cmd.creation_flags(CREATE_NO_WINDOW);
+                cmd.spawn()
+                    .with_context(|| format!("Falha ao abrir atalho ({path})"))?;
+            }
             Ok(())
         }
         AppLaunchTarget::Command(raw) => {
@@ -1100,10 +1114,25 @@ fn builtin_apps() -> Vec<AppEntry> {
             &["edge", "microsoft edge", "msedge"],
         ),
         make_builtin(
+            "Mozilla Firefox",
+            "firefox",
+            &["firefox"],
+            &["firefox", "mozilla", "mozilla firefox", "raposa"],
+        ),
+        make_builtin(
             "Explorador de Arquivos",
             "explorer",
             &["explorer"],
-            &["explorador", "explorador de arquivos", "arquivos", "explorer"],
+            &[
+                "explorador",
+                "explorador de arquivos",
+                "gerenciador de arquivos",
+                "meus arquivos",
+                "arquivos",
+                "pastas",
+                "explorer",
+                "file explorer",
+            ],
         ),
         make_builtin(
             "Terminal",
@@ -1133,13 +1162,103 @@ fn builtin_apps() -> Vec<AppEntry> {
             "YouTube",
             "https://www.youtube.com",
             &[],
-            &["youtube", "you tube", "iutube"],
+            &["youtube", "you tube", "iutube", "yutube", "utube"],
         ),
         make_builtin(
             "WhatsApp",
             "https://web.whatsapp.com",
             &["whatsapp"],
             &["whatsapp", "whats", "zap", "zapzap", "uatsap"],
+        ),
+        make_builtin(
+            "Google",
+            "https://www.google.com",
+            &[],
+            &["google", "gugol", "gugou", "buscador"],
+        ),
+        make_builtin(
+            "Gmail",
+            "https://mail.google.com",
+            &[],
+            &["gmail", "g mail", "email", "e mail"],
+        ),
+        make_builtin(
+            "Instagram",
+            "https://www.instagram.com",
+            &[],
+            &["instagram", "insta"],
+        ),
+        make_builtin(
+            "LinkedIn",
+            "https://www.linkedin.com",
+            &[],
+            &["linkedin", "linked in"],
+        ),
+        make_builtin(
+            "Netflix",
+            "https://www.netflix.com",
+            &[],
+            &["netflix", "net flix"],
+        ),
+        make_builtin(
+            "Spotify",
+            "https://open.spotify.com",
+            &["spotify"],
+            &["spotify", "spotifai"],
+        ),
+        make_builtin(
+            "ChatGPT",
+            "https://chatgpt.com",
+            &[],
+            &["chatgpt", "chat gpt", "gpt"],
+        ),
+        make_builtin(
+            "GitHub",
+            "https://github.com",
+            &[],
+            &["github", "git hub"],
+        ),
+        make_builtin(
+            "X (Twitter)",
+            "https://x.com",
+            &[],
+            &["twitter", "x"],
+        ),
+        make_builtin(
+            "Mercado Livre",
+            "https://www.mercadolivre.com.br",
+            &[],
+            &["mercado livre", "mercadolivre"],
+        ),
+        make_builtin(
+            "Amazon",
+            "https://www.amazon.com.br",
+            &[],
+            &["amazon"],
+        ),
+        make_builtin(
+            "Google Drive",
+            "https://drive.google.com",
+            &[],
+            &["google drive", "drive"],
+        ),
+        make_builtin(
+            "Google Docs",
+            "https://docs.google.com",
+            &[],
+            &["google docs", "docs"],
+        ),
+        make_builtin(
+            "Google Agenda",
+            "https://calendar.google.com",
+            &[],
+            &["google agenda", "google calendar", "calendar", "agenda"],
+        ),
+        make_builtin(
+            "Canva",
+            "https://www.canva.com",
+            &[],
+            &["canva"],
         ),
     ]
 }
@@ -1515,7 +1634,9 @@ pub fn phonetic_expand(norm: &str) -> String {
         "antigravidade" | "anti gravity" => "antigravity".into(),
         "bloco" | "notas" => "bloco de notas".into(),
         "calc" | "calculador" => "calculadora".into(),
-        "arquivos" | "explorador" => "explorador de arquivos".into(),
+        "arquivos" | "explorador" | "gerenciador de arquivos" | "meus arquivos" | "pastas" => {
+            "explorador de arquivos".into()
+        }
         "prompt" | "powershell" | "cmd" | "console" => "terminal".into(),
         "config" | "ajustes" | "settings" => "configuracoes".into(),
         _ => norm.to_string(),
@@ -1809,28 +1930,56 @@ pub fn cut_before_followup(text: &str) -> &str {
 
 pub fn strip_leading_articles(text: &str) -> &str {
     let mut s = text.trim();
-    for prefix in [
-        "o aplicativo ",
-        "o app ",
-        "o programa ",
-        "aplicativo ",
-        "app ",
-        "programa ",
-        "meu ",
-        "minha ",
-        "um novo ",
-        "uma nova ",
-        "novo ",
-        "nova ",
-        "o ",
-        "a ",
-        "os ",
-        "as ",
-        "um ",
-        "uma ",
-    ] {
-        if let Some(rest) = s.strip_prefix(prefix) {
-            s = rest.trim();
+    loop {
+        let before = s;
+        for prefix in [
+            "o site do ",
+            "o site da ",
+            "o site de ",
+            "site do ",
+            "site da ",
+            "site de ",
+            "a pagina do ",
+            "a pagina da ",
+            "pagina do ",
+            "pagina da ",
+            "o aplicativo do ",
+            "o aplicativo da ",
+            "o aplicativo ",
+            "aplicativo do ",
+            "aplicativo da ",
+            "aplicativo ",
+            "o app do ",
+            "o app da ",
+            "o app ",
+            "app do ",
+            "app da ",
+            "app ",
+            "o programa do ",
+            "o programa da ",
+            "o programa ",
+            "programa ",
+            "o meu ",
+            "a minha ",
+            "meu ",
+            "minha ",
+            "um novo ",
+            "uma nova ",
+            "novo ",
+            "nova ",
+            "o ",
+            "a ",
+            "os ",
+            "as ",
+            "um ",
+            "uma ",
+        ] {
+            if let Some(rest) = s.strip_prefix(prefix) {
+                s = rest.trim();
+            }
+        }
+        if s == before {
+            break;
         }
     }
     s

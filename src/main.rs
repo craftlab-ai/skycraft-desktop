@@ -2,6 +2,7 @@
 
 mod agent;
 mod app_index;
+mod browser_cdp;
 mod capture;
 mod control;
 mod cursor_overlay;

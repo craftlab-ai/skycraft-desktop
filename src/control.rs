@@ -28,6 +28,19 @@ pub enum DesktopAction {
     LaunchApp { query: String },
     /// OS-level window switcher via Win32 `EnumWindows` + `SetForegroundWindow`.
     FocusWindow { target: String },
+    /// Opens any `http://` or `https://` URL visibly in the user's real Windows browser.
+    OpenUrl { url: String },
+    /// Clicks a DOM element by `[id]` directly via Chrome/Edge DevTools Protocol (CDP, ~50ms).
+    BrowserClick { id: usize },
+    /// Types directly into a DOM input/contenteditable element by `[id]` via CDP (LinkedIn/Gmail/forms).
+    BrowserType {
+        id: usize,
+        text: String,
+        #[serde(default)]
+        press_enter: Option<bool>,
+    },
+    /// Navigates the active CDP browser tab directly to `url`.
+    BrowserNavigate { url: String },
     /// Clicks an element identified by its visual Set-of-Marks numeric badge (`[1]`, `[2]`, ...).
     SomClick { id: usize },
     /// Guide Mode: draws a click-through highlight box over the screen without clicking.
@@ -73,6 +86,30 @@ pub enum DesktopAction {
     Done { message: String },
 }
 
+/// Coordinate space declared by the AI when returning `(x, y)` actions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CoordSpace {
+    /// Real Windows virtual screen pixels (default; matches UI Automation & Set-of-Marks).
+    #[default]
+    Screen,
+    /// Pixels relative to the resized JPEG screenshot (`image_width x image_height`).
+    Image,
+    /// Normalized 0..=1000 coordinates relative to the captured monitor.
+    Norm1000,
+}
+
+/// Geometric mapping between screenshot image pixels and real Windows virtual screen pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct CoordMap {
+    pub screen_w: u32,
+    pub screen_h: u32,
+    pub image_w: u32,
+    pub image_h: u32,
+    pub monitor_x: i32,
+    pub monitor_y: i32,
+}
+
 impl DesktopAction {
     pub fn is_mutating(&self) -> bool {
         matches!(
@@ -88,13 +125,119 @@ impl DesktopAction {
                 | DesktopAction::Scroll { .. }
                 | DesktopAction::LaunchApp { .. }
                 | DesktopAction::FocusWindow { .. }
+                | DesktopAction::OpenUrl { .. }
+                | DesktopAction::BrowserClick { .. }
+                | DesktopAction::BrowserType { .. }
+                | DesktopAction::BrowserNavigate { .. }
         )
+    }
+
+    /// Returns true if this action carries raw `(x, y)` screen/image coordinates.
+    pub fn uses_xy_coords(&self) -> bool {
+        matches!(
+            self,
+            DesktopAction::Click { .. }
+                | DesktopAction::DoubleClick { .. }
+                | DesktopAction::RightClick { .. }
+                | DesktopAction::Move { .. }
+                | DesktopAction::AnnotateBox { .. }
+                | DesktopAction::AnnotateArrow { .. }
+                | DesktopAction::AnnotateLabel { .. }
+        )
+    }
+
+    /// Converts coordinates from `space` (`Image` or `Norm1000`) into real virtual-desktop pixels.
+    pub fn remap_coords(self, space: CoordSpace, map: CoordMap) -> Self {
+        if space == CoordSpace::Screen || map.screen_w == 0 || map.screen_h == 0 {
+            return self;
+        }
+        let (src_w, src_h) = match space {
+            CoordSpace::Screen => return self,
+            CoordSpace::Image => (map.image_w.max(1) as f64, map.image_h.max(1) as f64),
+            CoordSpace::Norm1000 => (1000.0, 1000.0),
+        };
+        let sx = map.screen_w as f64 / src_w;
+        let sy = map.screen_h as f64 / src_h;
+        let map_x = |v: i32| map.monitor_x + ((v as f64) * sx).round() as i32;
+        let map_y = |v: i32| map.monitor_y + ((v as f64) * sy).round() as i32;
+        let map_w = |v: i32| ((v as f64) * sx).round() as i32;
+        let map_h = |v: i32| ((v as f64) * sy).round() as i32;
+
+        match self {
+            DesktopAction::Click { x, y } => DesktopAction::Click {
+                x: map_x(x),
+                y: map_y(y),
+            },
+            DesktopAction::DoubleClick { x, y } => DesktopAction::DoubleClick {
+                x: map_x(x),
+                y: map_y(y),
+            },
+            DesktopAction::RightClick { x, y } => DesktopAction::RightClick {
+                x: map_x(x),
+                y: map_y(y),
+            },
+            DesktopAction::Move { x, y } => DesktopAction::Move {
+                x: map_x(x),
+                y: map_y(y),
+            },
+            DesktopAction::AnnotateBox {
+                x,
+                y,
+                width,
+                height,
+                label,
+                color,
+                ttl_ms,
+            } => DesktopAction::AnnotateBox {
+                x: map_x(x),
+                y: map_y(y),
+                width: map_w(width),
+                height: map_h(height),
+                label,
+                color,
+                ttl_ms,
+            },
+            DesktopAction::AnnotateArrow {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                label,
+                color,
+                ttl_ms,
+            } => DesktopAction::AnnotateArrow {
+                from_x: map_x(from_x),
+                from_y: map_y(from_y),
+                to_x: map_x(to_x),
+                to_y: map_y(to_y),
+                label,
+                color,
+                ttl_ms,
+            },
+            DesktopAction::AnnotateLabel {
+                x,
+                y,
+                text,
+                color,
+                ttl_ms,
+            } => DesktopAction::AnnotateLabel {
+                x: map_x(x),
+                y: map_y(y),
+                text,
+                color,
+                ttl_ms,
+            },
+            other => other,
+        }
     }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentDecision {
     pub thought: String,
+    /// Coordinate space used by raw `(x, y)` actions in this decision (`screen` | `image` | `norm1000`).
+    #[serde(default)]
+    pub coord_space: CoordSpace,
     /// Preferred: batch of sequential actions executed in 1 AI turn (4x-5x faster).
     #[serde(default)]
     pub actions: Vec<DesktopAction>,
@@ -254,7 +397,31 @@ pub fn execute_action(
             let _typing_guard = TypingBadgeGuard;
 
             let mut enigo = new_tagged_enigo()?;
-            enigo.text(text)?;
+            // For multi-line or long Portuguese text (LinkedIn posts, documents, emails),
+            // paste via Win32 Unicode clipboard + tagged Ctrl+V for instant, 100% accent-safe input.
+            let use_clipboard = text.contains('\n') || text.chars().count() >= 25;
+            let pasted = if use_clipboard {
+                match win_hooks::swap_clipboard_unicode(text) {
+                    Ok(prev_clip) => {
+                        let paste_ok = (|| -> Result<()> {
+                            enigo.key(Key::Control, Direction::Press)?;
+                            enigo.key(Key::Unicode('v'), Direction::Click)?;
+                            std::thread::sleep(Duration::from_millis(35));
+                            enigo.key(Key::Control, Direction::Release)?;
+                            Ok(())
+                        })();
+                        std::thread::sleep(Duration::from_millis(70));
+                        win_hooks::restore_clipboard_unicode(prev_clip);
+                        paste_ok.is_ok()
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                false
+            };
+            if !pasted {
+                enigo.text(text)?;
+            }
             if press_enter.unwrap_or(false) {
                 std::thread::sleep(Duration::from_millis(40));
                 if guard.is_killed() || win_hooks::human_holding_modifier() {
@@ -300,6 +467,32 @@ pub fn execute_action(
         DesktopAction::FocusWindow { target } => {
             let title = app_index::focus_window_by_query(target, guard)?;
             Ok(format!("Focada janela: \"{title}\""))
+        }
+        DesktopAction::OpenUrl { url } => {
+            let trimmed = url.trim();
+            if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+                return Err(anyhow!(
+                    "URL inválida em open_url (precisa começar com http:// ou https://): \"{trimmed}\""
+                ));
+            }
+            app_index::open_url_in_browser(trimmed)?;
+            Ok(format!("URL aberta no navegador: {trimmed}"))
+        }
+        DesktopAction::BrowserClick { id } => Err(anyhow!(
+            "BrowserClick [{id}] precisa ser executado no contexto da sessão CDP ativa"
+        )),
+        DesktopAction::BrowserType { id, .. } => Err(anyhow!(
+            "BrowserType [{id}] precisa ser executado no contexto da sessão CDP ativa"
+        )),
+        DesktopAction::BrowserNavigate { url } => {
+            let trimmed = url.trim();
+            if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+                return Err(anyhow!(
+                    "URL inválida em browser_navigate: \"{trimmed}\""
+                ));
+            }
+            app_index::open_url_in_browser(trimmed)?;
+            Ok(format!("URL aberta no navegador: {trimmed}"))
         }
         DesktopAction::SomClick { id } => Err(anyhow!(
             "SomClick [{id}] precisa ser resolvido contra o mapa Set-of-Marks do frame atual"
@@ -484,5 +677,54 @@ mod tests {
             parse_hotkey_list(&["ctrl".into(), "c".into()]).unwrap().len(),
             2
         );
+    }
+
+    #[test]
+    fn remap_coords_converts_image_and_norm1000_to_real_screen_pixels() {
+        let map_offset = CoordMap {
+            screen_w: 1920,
+            screen_h: 1080,
+            image_w: 1280,
+            image_h: 720,
+            monitor_x: 100,
+            monitor_y: 50,
+        };
+        let click_img = DesktopAction::Click { x: 640, y: 360 }
+            .remap_coords(CoordSpace::Image, map_offset);
+        assert!(matches!(click_img, DesktopAction::Click { x: 1060, y: 590 }));
+
+        let map_norm = CoordMap {
+            screen_w: 2000,
+            screen_h: 1000,
+            image_w: 1280,
+            image_h: 640,
+            monitor_x: 0,
+            monitor_y: 0,
+        };
+        let box_norm = DesktopAction::AnnotateBox {
+            x: 500,
+            y: 250,
+            width: 100,
+            height: 200,
+            label: None,
+            color: None,
+            ttl_ms: None,
+        }
+        .remap_coords(CoordSpace::Norm1000, map_norm);
+        assert!(matches!(
+            box_norm,
+            DesktopAction::AnnotateBox {
+                x: 1000,
+                y: 250,
+                width: 200,
+                height: 200,
+                ..
+            }
+        ));
+
+        // Screen coords stay untouched
+        let unchanged = DesktopAction::Click { x: 400, y: 300 }
+            .remap_coords(CoordSpace::Screen, map_offset);
+        assert!(matches!(unchanged, DesktopAction::Click { x: 400, y: 300 }));
     }
 }
