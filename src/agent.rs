@@ -197,6 +197,7 @@ pub async fn run_goal(
     }
 
     let mut no_change_streak = 0usize;
+    let mut idle_steering_streak = 0usize;
 
     for step in 1..=max_steps {
         if guard.is_killed() {
@@ -507,6 +508,7 @@ pub async fn run_goal(
 
         let mut pending_done: Option<String> = None;
         let mut last_wait_ms: u64 = 0;
+        let mut replanned_by_steering = false;
 
         for action in actions {
             if guard.is_killed() {
@@ -516,19 +518,37 @@ pub async fn run_goal(
                 ));
                 return;
             }
-            // If user sent a Mid-Task Steering note mid-batch, pause batch and replan immediately!
-            let live_steering = options.steering.drain_all();
-            if !live_steering.is_empty() {
-                for note in live_steering {
-                    emit(AgentEvent::Log(format!("[Steering ao vivo] \"{note}\"")));
-                    history.push(format!("AJUSTE DO USUÁRIO EM TEMPO REAL: \"{note}\""));
+
+            // NEVER let stray background-audio steering override a terminal `Reply` or a
+            // non-mutating `Done` (prevents 10-step infinite loops when TV/room audio leaks in).
+            if !should_interrupt_action_for_steering(&action, did_mutate) {
+                match &action {
+                    DesktopAction::Reply { message } | DesktopAction::Done { message } => {
+                        options.steering.clear();
+                        emit(AgentEvent::Finished(message.clone()));
+                        return;
+                    }
+                    _ => {}
                 }
-                pending_done = None;
-                break;
+            }
+
+            // If user sent a Mid-Task Steering note mid-batch, pause batch and replan (bounded cap)
+            if idle_steering_streak < 2 {
+                let live_steering = options.steering.drain_all();
+                if !live_steering.is_empty() {
+                    for note in live_steering {
+                        emit(AgentEvent::Log(format!("[Steering ao vivo] \"{note}\"")));
+                        history.push(format!("AJUSTE DO USUÁRIO EM TEMPO REAL: \"{note}\""));
+                    }
+                    pending_done = None;
+                    replanned_by_steering = true;
+                    break;
+                }
             }
 
             match &action {
                 DesktopAction::Reply { message } => {
+                    options.steering.clear();
                     emit(AgentEvent::Finished(message.clone()));
                     return;
                 }
@@ -538,6 +558,7 @@ pub async fn run_goal(
                         pending_done = Some(message.clone());
                         break;
                     } else {
+                        options.steering.clear();
                         emit(AgentEvent::Finished(message.clone()));
                         return;
                     }
@@ -592,6 +613,12 @@ pub async fn run_goal(
                 "Interrompido (mouse/teclado humano ou Kill Switch).".into(),
             ));
             return;
+        }
+
+        if did_mutate {
+            idle_steering_streak = 0;
+        } else if replanned_by_steering {
+            idle_steering_streak += 1;
         }
 
         // Dense 256x160 post-action visual + foreground-title verification (in-memory only)
@@ -731,6 +758,16 @@ fn resolve_som_action(action: DesktopAction, som_res: &som::SomOverlayResult) ->
         };
     }
     action
+}
+
+/// Returns `false` for terminal non-mutating responses (`Reply`, or `Done` when the screen was
+/// not mutated) so stray background-audio steering cannot trap the agent in an endless replan loop.
+fn should_interrupt_action_for_steering(action: &DesktopAction, did_mutate: bool) -> bool {
+    match action {
+        DesktopAction::Reply { .. } => false,
+        DesktopAction::Done { .. } => did_mutate,
+        _ => true,
+    }
 }
 
 /// Returns true when a voice transcript during Headset Barge-in is an explicit stop/abort command.
@@ -1172,6 +1209,31 @@ mod tests {
         assert!(is_barge_in_stop_word("Para!"));
         assert!(is_barge_in_stop_word("cancela"));
         assert!(!is_barge_in_stop_word("para o botão azul"));
+
+        // Terminal Reply or non-mutating Done MUST NOT be overridden by ambient steering noise
+        assert!(!should_interrupt_action_for_steering(
+            &DesktopAction::Reply {
+                message: "Não entendi.".into()
+            },
+            false
+        ));
+        assert!(!should_interrupt_action_for_steering(
+            &DesktopAction::Done {
+                message: "Encerrando.".into()
+            },
+            false
+        ));
+        // Mutating Done and active actions CAN still be steered mid-task
+        assert!(should_interrupt_action_for_steering(
+            &DesktopAction::Done {
+                message: "Cliquei.".into()
+            },
+            true
+        ));
+        assert!(should_interrupt_action_for_steering(
+            &DesktopAction::Click { x: 100, y: 200 },
+            false
+        ));
     }
 
     #[test]

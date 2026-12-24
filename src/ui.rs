@@ -638,11 +638,13 @@ impl SkycraftOrbApp {
                             self.conversation_memory.remove(0);
                         }
                     }
+                    self.steering_queue.clear();
                     self.speaker.speak(msg);
                     self.error_since = None;
                     self.set_listening_state();
                 }
                 AgentEvent::Error(err) => {
+                    self.steering_queue.clear();
                     self.push_log(format!("ERRO: {err}"));
                     self.orb_state = OrbState::Error;
                     self.caption = "Erro".to_string();
