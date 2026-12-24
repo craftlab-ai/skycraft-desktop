@@ -1,19 +1,72 @@
 use crate::app_index;
-use crate::capture;
+use crate::capture::{self, ScreenRingBuffer};
 use crate::control::{self, DesktopAction};
 use crate::cursor_overlay;
 use crate::fast_commands;
 use crate::providers::{self, ProviderKind, StepContext};
 use crate::safety::SafetyGuard;
+use crate::screen_overlay;
+use crate::som;
 use crate::ui_tree;
+use crate::win_hooks;
 use eframe::egui;
+use std::collections::VecDeque;
 use std::sync::{
-    Arc,
+    Arc, Mutex,
     atomic::AtomicBool,
     mpsc::Sender,
 };
 use std::time::Duration;
 use tokio::sync::oneshot;
+
+/// Thread-safe queue for Mid-Task Steering instructions spoken or typed while the agent is running.
+#[derive(Clone, Default)]
+pub struct SteeringQueue {
+    inner: Arc<Mutex<VecDeque<String>>>,
+}
+
+impl SteeringQueue {
+    pub fn push(&self, note: String) {
+        let trimmed = note.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if q.len() >= 8 {
+            q.pop_front();
+        }
+        q.push_back(trimmed.to_string());
+    }
+
+    pub fn drain_all(&self) -> Vec<String> {
+        let mut q = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        q.drain(..).collect()
+    }
+
+    pub fn clear(&self) {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+}
+
+/// Feature configuration passed to `run_goal`.
+#[derive(Clone)]
+pub struct AgentOptions {
+    pub som_auto_enabled: bool,
+    pub streaming_actions: bool,
+    pub ring_buffer: Option<Arc<ScreenRingBuffer>>,
+    pub steering: SteeringQueue,
+}
+
+impl Default for AgentOptions {
+    fn default() -> Self {
+        Self {
+            som_auto_enabled: true,
+            streaming_actions: true,
+            ring_buffer: None,
+            steering: SteeringQueue::default(),
+        }
+    }
+}
 
 #[derive(Debug)]
 pub enum AgentEvent {
@@ -42,6 +95,7 @@ pub async fn run_goal(
     conversation_memory: Vec<String>,
     guard: SafetyGuard,
     agent_acting: Arc<AtomicBool>,
+    options: AgentOptions,
     tx: Sender<(u64, AgentEvent)>,
     egui_ctx: egui::Context,
 ) {
@@ -148,6 +202,13 @@ pub async fn run_goal(
             return;
         }
 
+        // Drain any live Mid-Task Steering instructions spoken/typed while previous step ran
+        let steering_notes = options.steering.drain_all();
+        for note in &steering_notes {
+            emit(AgentEvent::Log(format!("[Steering] \"{note}\"")));
+            history.push(format!("AJUSTE DO USUÁRIO EM TEMPO REAL: \"{note}\""));
+        }
+
         emit(AgentEvent::Thinking(format!(
             "Vendo tela ({step}/{max_steps})..."
         )));
@@ -189,22 +250,55 @@ pub async fn run_goal(
             return;
         }
 
+        let fg_proc = win_hooks::foreground_process_name().unwrap_or_default();
+        let use_som = options.som_auto_enabled
+            && som::is_web_or_electron_window(&ui_snapshot.active_window, &fg_proc);
         let pw_rects = ui_snapshot.password_rects.clone();
-        let frame = match tokio::task::spawn_blocking(move || {
-            capture::capture_primary_screen(&pw_rects)
-        })
-        .await
-        {
-            Ok(Ok(f)) => f,
-            Ok(Err(e)) => {
-                emit(AgentEvent::Error(format!("Erro captura: {e}")));
-                return;
-            }
-            Err(e) => {
-                emit(AgentEvent::Error(format!("Erro interno captura: {e}")));
-                return;
+        let som_nodes = if use_som {
+            Some(ui_snapshot.elements.clone())
+        } else {
+            None
+        };
+
+        // Step 1 zero-latency Ring Buffer hit when a fresh (< 650ms) masked frame matches the active window
+        let cached_step1 = if step == 1 && !use_som {
+            options.ring_buffer.as_ref().and_then(|rb| {
+                rb.materialize_if_fresh(Duration::from_millis(650), &ui_snapshot.active_window)
+            })
+        } else {
+            None
+        };
+
+        let (frame, som_result) = if let Some(cached) = cached_step1 {
+            emit(AgentEvent::Log(
+                "[Ring Buffer] Frame mascarado fresco reutilizado (< 1ms)".into(),
+            ));
+            (cached, som::SomOverlayResult::default())
+        } else {
+            match tokio::task::spawn_blocking(move || {
+                capture::capture_primary_screen_with_som(&pw_rects, som_nodes.as_deref())
+            })
+            .await
+            {
+                Ok(Ok(pair)) => pair,
+                Ok(Err(e)) => {
+                    emit(AgentEvent::Error(format!("Erro captura: {e}")));
+                    return;
+                }
+                Err(e) => {
+                    emit(AgentEvent::Error(format!("Erro interno captura: {e}")));
+                    return;
+                }
             }
         };
+
+        if !som_result.marks.is_empty() {
+            emit(AgentEvent::Log(format!(
+                "[Set-of-Marks] {} badges aplicados em \"{}\"",
+                som_result.marks.len(),
+                ui_snapshot.active_window
+            )));
+        }
 
         emit(AgentEvent::Thinking(format!(
             "Pensando ({})...",
@@ -223,6 +317,11 @@ pub async fn run_goal(
             })
             .collect();
         let suggested_apps = app_index::suggest_top_apps(&goal, 5);
+        let som_table = som_result.prompt_table();
+        let ring_summary = options
+            .ring_buffer
+            .as_ref()
+            .and_then(|rb| rb.recent_change_summary());
 
         let step_ctx = StepContext {
             goal: &goal,
@@ -233,33 +332,86 @@ pub async fn run_goal(
             history: &history,
             open_windows: &open_windows,
             suggested_apps: &suggested_apps,
+            som_table: &som_table,
+            ring_summary: ring_summary.as_deref(),
+            steering_notes: &steering_notes,
+            no_change_streak,
         };
 
-        let decision = match providers::request_next_action(provider, &step_ctx, &guard).await {
-            Ok(d) => d,
+        let bounds = Some((frame.screen_width, frame.screen_height));
+        let mut did_mutate = false;
+        let stream_enabled = options.streaming_actions;
+        let som_for_stream = som_result.clone();
+        let mut streamed_history: Vec<String> = Vec::new();
+
+        let (decision, streamed_count) = match providers::request_next_action_streaming(
+            provider,
+            &step_ctx,
+            &guard,
+            |stream_act| {
+                if !stream_enabled || guard.is_killed() {
+                    return false;
+                }
+                if detect_action_risk_with_som(&stream_act, &som_for_stream, &guard).is_some() {
+                    return false;
+                }
+                let resolved = resolve_som_action(stream_act, &som_for_stream);
+                if guard.detect_risky_action(&resolved).is_some() {
+                    return false;
+                }
+                if resolved.is_mutating() {
+                    did_mutate = true;
+                }
+                emit(AgentEvent::Acting("Executando (stream)...".into()));
+                match control::execute_action(&resolved, &guard, bounds, Some(&agent_acting)) {
+                    Ok(summary) => {
+                        emit(AgentEvent::Log(format!("[{step}][stream] -> {summary}")));
+                        streamed_history.push(format!("Passo {step} (stream): {summary}"));
+                        true
+                    }
+                    Err(_) => false,
+                }
+            },
+        )
+        .await
+        {
+            Ok(pair) => pair,
             Err(e) => {
                 emit(AgentEvent::Error(format!("Erro IA: {e}")));
                 return;
             }
         };
 
+        history.extend(streamed_history);
+
         if guard.is_killed() {
             emit(AgentEvent::Error("Interrompido.".into()));
             return;
         }
 
-        let (thought, actions, ai_needs_confirm, ai_confirm_prompt) = decision.into_action_list();
+        let (thought, all_actions, ai_needs_confirm, ai_confirm_prompt) = decision.into_action_list();
         emit(AgentEvent::Log(format!("[{step}] {thought}")));
 
-        if actions.is_empty() {
+        if all_actions.is_empty() {
             emit(AgentEvent::Finished(thought));
             return;
         }
 
-        // Check ALL actions in the batch for safety risks; never let AI override SafetyGuard warnings
-        let detected_risks: Vec<String> = actions
+        // Skip actions already executed incrementally during streaming; check risk BEFORE resolving SomClick
+        let remaining_raw: Vec<DesktopAction> = all_actions
+            .into_iter()
+            .skip(streamed_count)
+            .collect();
+
+        // Check ALL remaining actions in the batch for safety risks; never let AI or SomClick override SafetyGuard
+        let detected_risks: Vec<String> = remaining_raw
             .iter()
-            .filter_map(|a| guard.detect_risky_action(a))
+            .filter_map(|a| detect_action_risk_with_som(a, &som_result, &guard))
+            .collect();
+
+        let actions: Vec<DesktopAction> = remaining_raw
+            .into_iter()
+            .map(|a| resolve_som_action(a, &som_result))
             .collect();
 
         if ai_needs_confirm || !detected_risks.is_empty() {
@@ -294,16 +446,25 @@ pub async fn run_goal(
             }
         }
 
-        let mut did_mutate = false;
         let mut pending_done: Option<String> = None;
-        let bounds = Some((frame.screen_width, frame.screen_height));
 
         for action in actions {
             if guard.is_killed() {
+                screen_overlay::clear();
                 emit(AgentEvent::Error(
                     "Interrompido (mouse/teclado humano ou Kill Switch).".into(),
                 ));
                 return;
+            }
+            // If user sent a Mid-Task Steering note mid-batch, pause batch and replan immediately!
+            let live_steering = options.steering.drain_all();
+            if !live_steering.is_empty() {
+                for note in live_steering {
+                    emit(AgentEvent::Log(format!("[Steering ao vivo] \"{note}\"")));
+                    history.push(format!("AJUSTE DO USUÁRIO EM TEMPO REAL: \"{note}\""));
+                }
+                pending_done = None;
+                break;
             }
 
             match &action {
@@ -410,9 +571,59 @@ pub async fn run_goal(
     )));
 }
 
+fn detect_action_risk_with_som(
+    action: &DesktopAction,
+    som_res: &som::SomOverlayResult,
+    guard: &SafetyGuard,
+) -> Option<String> {
+    if let DesktopAction::SomClick { id } = action
+        && let Some(mark) = som_res.resolve(*id)
+    {
+        return guard.detect_risky_action(&DesktopAction::UiClick {
+            name: mark.name.clone(),
+        });
+    }
+    guard.detect_risky_action(action)
+}
+
+fn resolve_som_action(action: DesktopAction, som_res: &som::SomOverlayResult) -> DesktopAction {
+    if let DesktopAction::SomClick { id } = action
+        && let Some(mark) = som_res.resolve(id)
+    {
+        return DesktopAction::Click {
+            x: mark.x,
+            y: mark.y,
+        };
+    }
+    action
+}
+
+/// Returns true when a voice transcript during Headset Barge-in is an explicit stop/abort command.
+pub fn is_barge_in_stop_word(transcript: &str) -> bool {
+    let lower = transcript
+        .trim()
+        .to_lowercase()
+        .trim_matches(|c: char| !c.is_alphanumeric() && !c.is_whitespace())
+        .to_string();
+    matches!(
+        lower.as_str(),
+        "para"
+            | "pare"
+            | "parar"
+            | "cancela"
+            | "cancelar"
+            | "chega"
+            | "silencio"
+            | "silêncio"
+            | "stop"
+            | "aborta"
+            | "abortar"
+    )
+}
+
 /// Returns true when the user explicitly asks to manipulate local native Windows UI
 /// (clicking on screen, typing into a local app, scrolling a local window, inspecting screen,
-/// or acting inside an installed native Windows app / open window).
+/// guiding visually with annotations, or acting inside an installed native Windows app / open window).
 /// Everything else (web browsing, shopping, research, coding, files, skills, chat) uses
 /// Antigravity's full autonomous browser + skills + knowledge engine directly!
 #[cfg_attr(not(test), allow(dead_code))]
@@ -436,6 +647,15 @@ fn needs_local_desktop_control_with_guard(goal: &str, guard: &SafetyGuard) -> bo
         "sobe a tela",
         "fecha a janela",
         "feche a janela",
+        "me mostra",
+        "me mostre",
+        "me guia",
+        "me guie",
+        "destaca onde",
+        "circula onde",
+        "aponta onde",
+        "limpa as anotações",
+        "limpa as anotacoes",
     ];
     if phrase_triggers.iter().any(|p| lower.contains(p)) {
         return true;
@@ -536,5 +756,51 @@ mod tests {
         assert!(needs_local_desktop_control("abre o terminal e lista a pasta"));
         assert!(needs_local_desktop_control("clica no botão enviar na tela"));
         assert!(needs_local_desktop_control("cola o texto aqui"));
+        assert!(needs_local_desktop_control("me mostra onde fica o botão salvar"));
+        assert!(needs_local_desktop_control("me guia nessa tela"));
+    }
+
+    #[test]
+    fn steering_queue_and_barge_in_stop_words_work() {
+        let q = SteeringQueue::default();
+        q.push("não, clica no segundo botão".into());
+        q.push("   ".into());
+        assert_eq!(q.drain_all(), vec!["não, clica no segundo botão"]);
+        assert!(q.drain_all().is_empty());
+
+        assert!(is_barge_in_stop_word("Para!"));
+        assert!(is_barge_in_stop_word("cancela"));
+        assert!(!is_barge_in_stop_word("para o botão azul"));
+    }
+
+    #[test]
+    fn som_click_targeting_destructive_button_triggers_safety_guard() {
+        let guard = SafetyGuard::default();
+        let som_res = som::SomOverlayResult {
+            marks: vec![
+                som::SomMark {
+                    id: 1,
+                    x: 100,
+                    y: 100,
+                    name: "Excluir arquivo".into(),
+                    control_type: "Button".into(),
+                },
+                som::SomMark {
+                    id: 2,
+                    x: 200,
+                    y: 100,
+                    name: "Abrir pasta".into(),
+                    control_type: "Button".into(),
+                },
+            ],
+        };
+        assert!(
+            detect_action_risk_with_som(&DesktopAction::SomClick { id: 1 }, &som_res, &guard)
+                .is_some()
+        );
+        assert!(
+            detect_action_risk_with_som(&DesktopAction::SomClick { id: 2 }, &som_res, &guard)
+                .is_none()
+        );
     }
 }

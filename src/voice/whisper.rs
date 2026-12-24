@@ -52,7 +52,7 @@ impl LocalWhisper {
         let model = m::model::Whisper::load(&vb, config.clone())
             .context("Falha ao carregar modelo Whisper")?;
 
-        let mel_filters = build_mel_filters(16_000, m::N_FFT, config.num_mel_bins);
+        let mel_filters = load_official_mel_filters(config.num_mel_bins);
 
         let token_id = |tok: &str| -> Result<u32> {
             tokenizer
@@ -217,6 +217,58 @@ fn clean_transcript(raw: &str) -> String {
     trimmed.to_string()
 }
 
+/// Loads official OpenAI Whisper `melfilters.bytes` (little-endian f32, 80 or 128 bins) when
+/// present via `SKYCRAFT_MELFILTERS_PATH` or next to the executable, falling back cleanly to
+/// exact Slaney-normalized `build_mel_filters` matching OpenAI's `mel_filters.npz`.
+pub fn load_official_mel_filters(num_mel_bins: usize) -> Vec<f32> {
+    let mut candidates = Vec::new();
+    if let Ok(env_path) = std::env::var("SKYCRAFT_MELFILTERS_PATH")
+        && !env_path.trim().is_empty()
+    {
+        candidates.push(std::path::PathBuf::from(env_path.trim()));
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        let fname = if num_mel_bins == 128 {
+            "melfilters128.bytes"
+        } else {
+            "melfilters.bytes"
+        };
+        candidates.push(dir.join(fname));
+        candidates.push(dir.join("assets").join(fname));
+    }
+
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(&path)
+            && let Some(parsed) = parse_mel_filters_bytes(&bytes, num_mel_bins)
+        {
+            return parsed;
+        }
+    }
+
+    build_mel_filters(16_000, m::N_FFT, num_mel_bins)
+}
+
+/// Parses and validates an official OpenAI `melfilters.bytes` little-endian `f32` matrix
+/// of exact shape `(num_mel_bins, N_FFT / 2 + 1)`. Rejects truncated or NaN/negative matrices.
+pub fn parse_mel_filters_bytes(bytes: &[u8], num_mel_bins: usize) -> Option<Vec<f32>> {
+    let n_freqs = m::N_FFT / 2 + 1;
+    let expected_floats = num_mel_bins.checked_mul(n_freqs)?;
+    if bytes.len() != expected_floats * 4 {
+        return None;
+    }
+    let mut out = Vec::with_capacity(expected_floats);
+    for &chunk in bytes.as_chunks::<4>().0 {
+        let v = f32::from_le_bytes(chunk);
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        out.push(v);
+    }
+    Some(out)
+}
+
 /// Generates Slaney-normalized Mel filterbank matching OpenAI Whisper / librosa.filters.mel.
 fn build_mel_filters(sample_rate: usize, n_fft: usize, n_mels: usize) -> Vec<f32> {
     let n_freqs = n_fft / 2 + 1;
@@ -295,5 +347,23 @@ mod tests {
         assert_eq!(clean_transcript("Obrigado."), "");
         assert_eq!(clean_transcript("T T T T T T"), "");
         assert_eq!(clean_transcript("Abre a calculadora"), "Abre a calculadora");
+    }
+
+    #[test]
+    fn parse_mel_filters_bytes_validates_official_shape_and_values() {
+        let generated = build_mel_filters(16_000, m::N_FFT, 80);
+        assert_eq!(generated.len(), 80 * (m::N_FFT / 2 + 1));
+
+        let mut bytes = Vec::with_capacity(generated.len() * 4);
+        for &v in &generated {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        let parsed = parse_mel_filters_bytes(&bytes, 80).expect("valid 80-bin mel matrix");
+        assert_eq!(parsed.len(), generated.len());
+        assert!((parsed[100] - generated[100]).abs() < 1e-6);
+
+        // Truncated buffer or wrong bin count must fail safely
+        assert!(parse_mel_filters_bytes(&bytes[..100], 80).is_none());
+        assert!(parse_mel_filters_bytes(&bytes, 128).is_none());
     }
 }

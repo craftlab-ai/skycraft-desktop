@@ -61,6 +61,7 @@ enum AgyTurnError {
 
 static AGY_SESSION: OnceLock<Mutex<Option<PersistentAgy>>> = OnceLock::new();
 static ACTIVE_MODEL: OnceLock<std::sync::Mutex<AgyModel>> = OnceLock::new();
+static DUAL_ROUTING: AtomicBool = AtomicBool::new(true);
 static SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 
 pub fn current_model() -> AgyModel {
@@ -76,6 +77,42 @@ pub fn set_model(model: AgyModel) {
         .lock()
     {
         *m = model;
+    }
+}
+
+pub fn dual_routing_enabled() -> bool {
+    DUAL_ROUTING.load(Ordering::Relaxed)
+}
+
+pub fn set_dual_routing_enabled(enabled: bool) {
+    DUAL_ROUTING.store(enabled, Ordering::Relaxed);
+}
+
+/// Dual-Model Routing (Fast Model + Planner):
+/// - Conversational / non-vision turns stay on the ultra-fast model (`HydrogenLow`).
+/// - Vision desktop tasks escalate to `HydrogenMedium` (Planner), and further escalate to
+///   `NeonMedium` when recovering from `no_change_streak >= 1` or deep multi-step loops (`step >= 4`).
+/// - When Dual Routing is disabled, always honors the user's manually selected `current_model()`.
+pub fn select_model_for_turn(
+    dual_enabled: bool,
+    manual_model: AgyModel,
+    needs_vision: bool,
+    step_index: usize,
+    no_change_streak: usize,
+) -> AgyModel {
+    if !dual_enabled {
+        return manual_model;
+    }
+    if !needs_vision {
+        return AgyModel::HydrogenLow;
+    }
+    if no_change_streak >= 1 || step_index >= 4 {
+        AgyModel::NeonMedium
+    } else {
+        match manual_model {
+            AgyModel::NeonMedium => AgyModel::NeonMedium,
+            _ => AgyModel::HydrogenMedium,
+        }
     }
 }
 
@@ -175,12 +212,16 @@ impl PersistentAgy {
         })
     }
 
-    async fn send_turn(
+    async fn send_turn_streaming<F>(
         &mut self,
         prompt: &str,
         guard: &SafetyGuard,
         turn_timeout_secs: u64,
-    ) -> std::result::Result<String, AgyTurnError> {
+        mut on_delta: F,
+    ) -> std::result::Result<String, AgyTurnError>
+    where
+        F: FnMut(&str),
+    {
         if guard.is_killed() {
             return Err(AgyTurnError::Cancelled);
         }
@@ -257,9 +298,15 @@ impl PersistentAgy {
                     }
                     if let Some(resp) = res.and_then(|r| r.get("response")).and_then(|s| s.as_str())
                     {
+                        if response_text.is_empty() {
+                            on_delta(resp);
+                        }
                         response_text = resp.to_string();
                     }
                     return Ok(response_text);
+                } else if let Some(chunk) = extract_stream_delta(&val) {
+                    response_text.push_str(chunk);
+                    on_delta(chunk);
                 }
             }
         };
@@ -278,6 +325,27 @@ impl PersistentAgy {
     }
 }
 
+fn extract_stream_delta(val: &Value) -> Option<&str> {
+    if let Some(s) = val.get("delta").and_then(|d| d.as_str()) {
+        return Some(s);
+    }
+    if let Some(s) = val
+        .get("delta")
+        .and_then(|d| d.get("text"))
+        .and_then(|t| t.as_str())
+    {
+        return Some(s);
+    }
+    if let Some(s) = val
+        .get("message")
+        .and_then(|m| m.get("content"))
+        .and_then(|c| c.as_str())
+    {
+        return Some(s);
+    }
+    None
+}
+
 async fn store_or_kill_session(lock: &Mutex<Option<PersistentAgy>>, session: PersistentAgy) {
     let mut session_guard = lock.lock().await;
     if !SHUTTING_DOWN.load(Ordering::SeqCst) && session_guard.is_none() {
@@ -288,18 +356,22 @@ async fn store_or_kill_session(lock: &Mutex<Option<PersistentAgy>>, session: Per
     }
 }
 
-/// Calls the persistent warm `agy.exe` session using the currently selected Antigravity model.
-/// Supports extended timeout (`120s`) when running full autonomous browser/skills workflows.
-pub async fn invoke_with_timeout(
+/// Calls the persistent warm `agy.exe` session with optional dual-model override and live delta callback.
+pub async fn invoke_with_model_and_stream<F>(
     binary: &Path,
     prompt: &str,
+    model_override: Option<AgyModel>,
     guard: &SafetyGuard,
     turn_timeout_secs: u64,
-) -> Result<String> {
+    mut on_delta: F,
+) -> Result<String>
+where
+    F: FnMut(&str),
+{
     if SHUTTING_DOWN.load(Ordering::SeqCst) {
         return Err(anyhow!("Aplicativo em encerramento"));
     }
-    let desired_model = current_model();
+    let desired_model = model_override.unwrap_or_else(current_model);
     let lock = AGY_SESSION.get_or_init(|| Mutex::new(None));
 
     // Take existing session out of Mutex so we NEVER hold the lock during `spawn()`
@@ -329,7 +401,10 @@ pub async fn invoke_with_timeout(
         return Err(anyhow!("Interrompido pelo usuário"));
     }
 
-    match session.send_turn(prompt, guard, turn_timeout_secs).await {
+    match session
+        .send_turn_streaming(prompt, guard, turn_timeout_secs, &mut on_delta)
+        .await
+    {
         Ok(resp) => {
             store_or_kill_session(lock, session).await;
             Ok(resp)
@@ -349,7 +424,10 @@ pub async fn invoke_with_timeout(
                 return Err(e);
             }
             let mut fresh = PersistentAgy::spawn(binary, desired_model, Some(guard)).await?;
-            match fresh.send_turn(prompt, guard, turn_timeout_secs).await {
+            match fresh
+                .send_turn_streaming(prompt, guard, turn_timeout_secs, &mut on_delta)
+                .await
+            {
                 Ok(text) => {
                     store_or_kill_session(lock, fresh).await;
                     Ok(text)
@@ -365,15 +443,6 @@ pub async fn invoke_with_timeout(
             }
         }
     }
-}
-
-pub async fn invoke(
-    binary: &Path,
-    prompt: &str,
-    _image_path: Option<&Path>,
-    guard: &SafetyGuard,
-) -> Result<String> {
-    invoke_with_timeout(binary, prompt, guard, 45).await
 }
 
 /// Checks real Antigravity subscription login & quota status via `agy usage`.
@@ -484,5 +553,29 @@ mod tests {
         let summary = parse_agy_usage_summary(sample);
         assert!(summary.contains("marlon@example.com"));
         assert!(!summary.contains("==="));
+    }
+
+    #[test]
+    fn dual_model_routing_escalates_for_vision_and_stuck_recovery() {
+        // Fast chat uses HydrogenLow
+        assert_eq!(
+            select_model_for_turn(true, AgyModel::HydrogenLow, false, 1, 0),
+            AgyModel::HydrogenLow
+        );
+        // Visual step 1 uses Planner (HydrogenMedium)
+        assert_eq!(
+            select_model_for_turn(true, AgyModel::HydrogenLow, true, 1, 0),
+            AgyModel::HydrogenMedium
+        );
+        // No-change streak escalates to NeonMedium
+        assert_eq!(
+            select_model_for_turn(true, AgyModel::HydrogenLow, true, 2, 1),
+            AgyModel::NeonMedium
+        );
+        // Disabled dual routing always honors manual selection
+        assert_eq!(
+            select_model_for_turn(false, AgyModel::HydrogenLow, true, 5, 2),
+            AgyModel::HydrogenLow
+        );
     }
 }

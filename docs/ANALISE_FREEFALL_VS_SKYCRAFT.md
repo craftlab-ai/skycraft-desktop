@@ -61,6 +61,6 @@ Auditoria baseada no código-fonte real de `walidboulanouar/freefall` (especialm
 ---
 
 ## Prioridade Recomendada de Implementação no Skycraft
-1. **Sprint A (Voz + Resposta Instantânea):** *EarlyTranscriber* (transcreve já nos `250 ms`), *Noise Escape* no VAD, animação assimétrica da bolinha e comandos contextuais (`BROWSER_ONLY` + `de novo`).
-2. **Sprint B (Segurança + Zero Erros de Clique):** Hook Win32 com `EVENT_TAG` (mexeu no mouse = agente para na hora), *Approve Settle* de `500 ms` na confirmação, rejeição de coordenadas fora da tela e tarja preta automática sobre campos `IsPassword`.
-3. **Sprint C (Inteligência Real na Tela):** Verificação pós-ação em grade densa (`256×160`) com recusa de `"done"` falso e detecção de loop travado + cliques sem mover mouse via `InvokePattern`.
+1. **Sprint A (Voz + Resposta Instantânea) — [CONCLUÍDO]:** *EarlyTranscriber* (transcreve já nos `250 ms`), *Noise Escape* + VAD espectral (300–3400 Hz), animação assimétrica da bolinha e comandos contextuais (`BROWSER_ONLY` + `de novo` / `desce mais`, `#21`).
+2. **Sprint B (Segurança + Zero Erros de Clique) — [CONCLUÍDO]:** Hook Win32 com `EVENT_TAG`, *Approve Settle* de `500 ms`, rejeição de coordenadas fora da tela, tarja preta automática sobre campos `IsPassword` e Ring Buffer contínuo *fail-closed* (`#15`).
+3. **Sprint C (Inteligência Real na Tela & Ecossistema) — [CONCLUÍDO]:** Verificação pós-ação em grade densa (`256×160`), cliques sem mover mouse (`InvokePattern`), Modo Guia com Anotações (`#10`), Quick Command Bar (`#11`), System Tray + Auto-Start (`#12`), Mid-Task Steering + Barge-in (`#13`), Tabela Mel oficial (`#14`), Streaming de ações (`#16`), Servidor MCP `skycraft mcp` (`#17`), Set-of-Marks (`#18`), Ollama/LM Studio (`#19`) e Modelo Duplo (`#20`).
