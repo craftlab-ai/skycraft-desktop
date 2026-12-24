@@ -2,8 +2,8 @@ use anyhow::{Result, anyhow};
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use std::collections::VecDeque;
 use std::sync::{
-    Arc,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    Arc, OnceLock,
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     mpsc::Sender,
 };
 use std::time::{Duration, Instant};
@@ -20,6 +20,36 @@ pub enum MicUtterance {
 /// Real-time smoothed RMS level of the Windows default audio output (WASAPI loopback)
 /// so YouTube videos / music / TTS playback automatically raise the mic echo threshold.
 static SPEAKER_OUT_RMS_BITS: AtomicU32 = AtomicU32::new(0);
+/// Monotonic timestamp (ms since process start) of the last WASAPI loopback callback.
+/// Windows stops firing loopback callbacks when playback pauses, so stale RMS MUST decay to 0.
+static SPEAKER_OUT_UPDATED_MS: AtomicU64 = AtomicU64::new(0);
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn monotonic_ms() -> u64 {
+    MONO_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
+}
+
+/// Decays stale WASAPI loopback RMS back to `0.0` once playback stops and Windows ceases
+/// invoking loopback callbacks, preventing the mic threshold from staying frozen high.
+fn fresh_speaker_rms(raw_rms: f32, age_ms: u64) -> f32 {
+    if raw_rms <= 0.0 || age_ms >= 900 {
+        0.0
+    } else if age_ms <= 250 {
+        raw_rms
+    } else {
+        raw_rms * (1.0 - (age_ms - 250) as f32 / 650.0)
+    }
+}
+
+fn current_speaker_rms() -> f32 {
+    let updated = SPEAKER_OUT_UPDATED_MS.load(Ordering::Relaxed);
+    if updated == 0 {
+        return 0.0;
+    }
+    let age_ms = monotonic_ms().saturating_sub(updated);
+    let raw = f32::from_bits(SPEAKER_OUT_RMS_BITS.load(Ordering::Relaxed));
+    fresh_speaker_rms(raw, age_ms)
+}
 
 /// Continuously listens to the default Windows microphone via WASAPI (`cpal`).
 /// Features:
@@ -176,6 +206,7 @@ fn start_wasapi_loopback_monitor(host: &cpal::Host) -> Option<cpal::Stream> {
             prev * 0.82 + rms * 0.18
         };
         SPEAKER_OUT_RMS_BITS.store(next.to_bits(), Ordering::Relaxed);
+        SPEAKER_OUT_UPDATED_MS.store(monotonic_ms().max(1), Ordering::Relaxed);
     };
 
     let stream = match cfg.sample_format() {
@@ -324,7 +355,7 @@ fn process_samples(
         vad.noise_floor = (vad.noise_floor * (1.0 - alpha) + rms * alpha).clamp(0.0015, 0.025);
     }
     let base_threshold = (vad.noise_floor * 2.15).max(0.0085);
-    let speaker_rms = f32::from_bits(SPEAKER_OUT_RMS_BITS.load(Ordering::Relaxed));
+    let speaker_rms = current_speaker_rms();
     let dynamic_threshold = effective_echo_threshold(base_threshold, tts_active, speaker_rms);
 
     let visual_level = ((rms - vad.noise_floor).max(0.0) * 20.0).clamp(0.0, 1.0);
@@ -806,5 +837,10 @@ mod tests {
         assert!(youtube > 0.06);
         let tts_echo = effective_echo_threshold(0.010, true, 0.15);
         assert!(tts_echo >= 0.10);
+
+        // Once WASAPI loopback stops firing callbacks after media pause, RMS decays cleanly to 0
+        assert!((fresh_speaker_rms(0.25, 100) - 0.25).abs() < 1e-5);
+        assert!(fresh_speaker_rms(0.25, 575) > 0.05 && fresh_speaker_rms(0.25, 575) < 0.20);
+        assert_eq!(fresh_speaker_rms(0.25, 950), 0.0);
     }
 }
