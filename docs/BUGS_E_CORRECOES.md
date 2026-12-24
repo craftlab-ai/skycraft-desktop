@@ -4,7 +4,7 @@ Histórico técnico de todos os erros encontrados durante o desenvolvimento e au
 
 ---
 
-## v0.2.2+ — Auditoria ao Vivo End-to-End (12 Bugs Corrigidos em 7 Merges Atômicos)
+## v0.2.3 — Auditoria ao Vivo End-to-End (12 Bugs Corrigidos em 7 Merges Atômicos)
 
 | ID | Severidade | Bug / Sintoma | Causa Raiz | Arquivos | Correção Aplicada |
 | :--- | :--- | :--- | :--- | :--- | :--- |

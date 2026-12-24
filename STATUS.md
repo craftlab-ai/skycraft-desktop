@@ -1,6 +1,6 @@
 # STATUS — Skycraft Desktop
 
-**Versão atual:** `v0.2.2` | **Repositório:** `https://github.com/craftlab-ai/skycraft-desktop`
+**Versão atual:** `v0.2.3` | **Repositório:** `https://github.com/craftlab-ai/skycraft-desktop`
 
 ## Feito
 - `v0.1.0` — Bolinha flutuante 100% Rust (`egui`), voz local pt-BR (`cpal` + `candle` Whisper + TTS), assinaturas (`Antigravity`, `Claude`, `Codex`, `Gemini`), roteador `< 5 ms`, hooks Win32 `EVENT_TAG`, grade `256×160`, tarja preta `IsPassword`, `InvokePattern`/`ValuePattern`.
