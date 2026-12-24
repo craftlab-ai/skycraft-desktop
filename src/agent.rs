@@ -322,12 +322,22 @@ pub async fn run_goal(
             .collect();
         let suggested_apps = app_index::suggest_top_apps(&goal, 5);
         let som_table = som_result.prompt_table();
-        let cdp_snapshot = if use_som && browser_cdp::is_cdp_available() {
+        // Only read Chromium CDP DOM when a Chromium browser is actually foregrounded
+        // (prevents background Chrome tabs from leaking into Firefox/Electron prompts)
+        // and strictly filter out sensitive banking/vault tabs by both title and URL.
+        let cdp_snapshot = if use_som
+            && browser_cdp::is_chromium_process(&fg_proc)
+            && browser_cdp::is_cdp_available()
+        {
             let win_t = ui_snapshot.active_window.clone();
             tokio::task::spawn_blocking(move || browser_cdp::snapshot_active_page_dom(&win_t, 60))
                 .await
                 .ok()
                 .flatten()
+                .filter(|c| {
+                    !guard.is_sensitive_window(&c.tab_title)
+                        && !guard.is_sensitive_window(&c.tab_url)
+                })
         } else {
             None
         };
